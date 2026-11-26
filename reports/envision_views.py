@@ -376,6 +376,31 @@ class EnvisionLEMReportView(APIView):
         )
 
 
+# A LEM number typed by the user: the number people see, "<yy>-<6 digits>" (e.g. "26-100235").
+TYPED_LEM_NUMBER = re.compile(r"^(\d{2})-(\d{6})$")
+
+
+def _typed_lem_number(raw, workspace, ticket_date, prefix):
+    """The stored lem_number ("FTF-100235") for a LEM number the user typed ("26-100235"), or (None, error).
+    The year must be the ticket date's (it is printed from lem_date), and the number must not be used by any
+    ticket in the workspace — voided ones included, since numbers are never reused."""
+    text = re.sub(r"\s+", "", raw or "")
+    match = TYPED_LEM_NUMBER.match(text)
+    if not match:
+        return None, "Enter the LEM number as YY-NNNNNN, e.g. 26-100235."
+    year, sequence = match.groups()
+    if int(sequence) == 0:
+        return None, "The LEM number can't be 000000."
+    if year != f"{ticket_date:%y}":
+        return None, (f"The LEM number starts with {year}, but the ticket is dated {ticket_date:%Y}. "
+                      f"Use {ticket_date:%y}-{sequence}.")
+    lem_number = f"{prefix}{sequence}"
+    taken = LEMReport.all_objects.filter(project__workspace=workspace, lem_number=lem_number).first()
+    if taken:
+        return None, f"LEM number {taken.ticket_number_for(0)} is already used. Enter a different number."
+    return lem_number, None
+
+
 class EnvisionFieldTicketLEMFromPayloadView(APIView):
     """
     POST /api/reports/envision/fieldTicket_Lem/payload/
@@ -457,6 +482,14 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         except Task.DoesNotExist:
             return Response({"error": "Task not found for this project"}, status=404)
 
+        # ?lem_number=26-100235: the user's own LEM number (stored as FTF-100235); the next number when none is given.
+        typed_lem_number = None
+        if (request.query_params.get("lem_number") or "").strip():
+            typed_lem_number, problem = _typed_lem_number(
+                request.query_params["lem_number"], project.workspace, entry_date, self.FTF_DB_PREFIX)
+            if problem:
+                return Response({"error": problem, "lem_number": [problem]}, status=400)
+
         # All-or-nothing: if any row fails, roll back the whole batch rather
         # than generate a field ticket that's silently missing an employee.
         created_entry_ids = []
@@ -491,23 +524,29 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         # Always a brand-new LEM in this endpoint's OWN "FTF-" number series —
         # a separate sequence from fieldTicket_Lem/'s "FT-" numbers (the two
         # prefixes can never match each other's lem_number__startswith).
-        last_ftf = (
-            LEMReport.all_objects
-            .filter(project__workspace=workspace, lem_number__startswith=self.FTF_DB_PREFIX)
-            .order_by("-id")
-            .first()
-        )
-        try:
-            last_num = int(last_ftf.lem_number.replace(self.FTF_DB_PREFIX, "")) if last_ftf else 0
-        except ValueError:
-            last_num = 0
+        # The next number is one past the HIGHEST used (numbers are zero-padded, so text order is number order) —
+        # not the last created — so a number someone typed in is never handed out again.
+        if typed_lem_number:
+            lem_number = typed_lem_number
+        else:
+            last_ftf = (
+                LEMReport.all_objects
+                .filter(project__workspace=workspace, lem_number__regex=rf"^{self.FTF_DB_PREFIX}\d{{6}}$")
+                .order_by("-lem_number")
+                .first()
+            )
+            try:
+                last_num = int(last_ftf.lem_number.replace(self.FTF_DB_PREFIX, "")) if last_ftf else 0
+            except ValueError:
+                last_num = 0
+            lem_number = f"{self.FTF_DB_PREFIX}{last_num + 1:06d}"
 
         lem_report = LEMReport(
             requester=request.user,
             project=project,
             task=task,
             lem_date=entry_date,
-            lem_number=f"{self.FTF_DB_PREFIX}{last_num + 1:06d}",
+            lem_number=lem_number,
             report_data={},
         )
         lem_report.save()
