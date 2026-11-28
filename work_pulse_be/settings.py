@@ -35,6 +35,7 @@ INSTALLED_APPS = [
     'reports',
     'user_permissions',
     'notifications',
+    'purchase_orders',
     'corsheaders',
     'msgraphbackend',
 

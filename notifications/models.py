@@ -8,7 +8,8 @@ from workspaces.models import Workspace
 
 
 class Notification(models.Model):
-    """One in-app notification (the bell): something happened to the recipient's time or field ticket."""
+    """One in-app notification (the bell): something happened to the recipient's time, field ticket or purchase
+    order."""
 
     TIME_APPROVED = "time_approved"
     TIME_REJECTED = "time_rejected"
@@ -16,6 +17,12 @@ class Notification(models.Model):
     TICKET_REJECTED = "ticket_rejected"
     TICKET_INVOICED = "ticket_invoiced"
     TICKET_UPDATED = "ticket_updated"
+    PO_SUBMITTED = "po_submitted"
+    PO_APPROVED = "po_approved"
+    PO_REJECTED = "po_rejected"
+    PO_CANCELLED = "po_cancelled"
+    PO_CLOSED = "po_closed"
+    PO_INVOICE_RECORDED = "po_invoice_recorded"
     KIND_CHOICES = (
         (TIME_APPROVED, "Time approved"),
         (TIME_REJECTED, "Time rejected"),
@@ -23,6 +30,12 @@ class Notification(models.Model):
         (TICKET_REJECTED, "Field ticket rejected"),
         (TICKET_INVOICED, "Field ticket invoiced"),
         (TICKET_UPDATED, "Field ticket updated"),
+        (PO_SUBMITTED, "Purchase order submitted"),
+        (PO_APPROVED, "Purchase order approved"),
+        (PO_REJECTED, "Purchase order rejected"),
+        (PO_CANCELLED, "Purchase order cancelled"),
+        (PO_CLOSED, "Purchase order closed"),
+        (PO_INVOICE_RECORDED, "Purchase order invoice recorded"),
     )
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)

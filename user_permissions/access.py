@@ -90,7 +90,11 @@ def ensure_starter_groups(workspace, created_by=None):
 def group_for_role(workspace, role):
     """The starter group that matches an old role (for members added the old way), else the default group."""
     groups = ensure_starter_groups(workspace)
-    by_role = {g.base_role: g for g in groups.values() if g.name in {n for n, *_ in STARTER_GROUPS}}
+    # The first starter group for each role (Finance shares "user" with Crew; Crew comes first).
+    by_role = {}
+    for name, *_ in STARTER_GROUPS:
+        if name in groups:
+            by_role.setdefault(groups[name].base_role, groups[name])
     return by_role.get(role) or next((g for g in groups.values() if g.is_default), None)
 
 

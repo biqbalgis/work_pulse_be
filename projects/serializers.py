@@ -6,6 +6,8 @@ from .models import Project, JobTitle, ProjectRole, UserProjectRole, RoleTemplat
 class ProjectSerializer(serializers.ModelSerializer):
     workspace_name = serializers.CharField(source='workspace.name', read_only=True)
     client_name = serializers.CharField(source='client.name', read_only=True)
+    # Project purchase orders are numbered with it ("26-CNRL-00001").
+    client_code = serializers.CharField(source='client.code', read_only=True, default=None)
     archived_by_name = serializers.SerializerMethodField()
 
     class Meta:

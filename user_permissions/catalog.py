@@ -82,6 +82,16 @@ CATALOG = [
         ("profitability", "Profitability", "Costs and margins in the Expert report."),
         ("payroll_export", "Export payroll", "Payroll spreadsheets."),
     ]),
+    ("purchase_orders", "Purchase orders", [
+        ("view", "Open purchase orders", "The Purchase Orders page and their own POs."),
+        ("add", "Create purchase orders", "Raise POs and edit / submit their own drafts."),
+        ("view_all", "View all purchase orders", "Everyone's POs and their history."),
+        ("approve", "Approve / reject purchase orders", "The PO number is given on approval. Never their own POs."),
+        ("cancel", "Cancel purchase orders", "Cancel an approved PO (its number is never reused)."),
+        ("manage_equipment", "Manage PO equipment", "The equipment list POs are raised for."),
+        ("manage_vendors", "Manage vendors", ""),
+        ("finance", "Finance: PO invoices", "Vendor invoices against POs, payments and balances. Hidden from everyone else."),
+    ]),
 ]
 
 AREAS = {area: label for area, label, _ in CATALOG}
@@ -104,11 +114,13 @@ LEGACY_MODULE_CODES = {
     "organization": "organization.view",
     "team": "team.view",
     "lem_approval": "field_tickets.approve",
+    "purchase_orders": "purchase_orders.view",
 }
 
 # The groups every workspace starts with, made from the old roles (what each role could do). Admins can change
 # them, except the Administrator group, which always has everything.
 ADMINISTRATOR = "Administrator"
+FINANCE = "Finance"
 STARTER_GROUPS = [
     # (name, old role it replaces, description, permissions)
     (ADMINISTRATOR, "admin", "Full access to everything in the workspace.", sorted(ALL_CODES)),
@@ -123,6 +135,8 @@ STARTER_GROUPS = [
         "field_tickets.view", "field_tickets.add",
         "time_off.view",
         "reports.view", "reports.expert", "reports.payroll_export",
+        "purchase_orders.view", "purchase_orders.add", "purchase_orders.view_all", "purchase_orders.approve",
+        "purchase_orders.manage_equipment", "purchase_orders.manage_vendors",
     ]),
     ("Field Manager", "field_manager", "Supervises field work: everyone's time and field tickets.", [
         "dashboard.view",
@@ -132,6 +146,7 @@ STARTER_GROUPS = [
         "approvals.view",
         "field_tickets.view", "field_tickets.add",
         "time_off.view",
+        "purchase_orders.view", "purchase_orders.add",
     ]),
     ("Crew", "user", "Logs their own time, field tickets and time off.", [
         "dashboard.view",
@@ -139,6 +154,16 @@ STARTER_GROUPS = [
         "approvals.view",
         "field_tickets.view", "field_tickets.add",
         "time_off.view",
+        "purchase_orders.view", "purchase_orders.add",
+    ]),
+    # Not an old role: members only get here when someone picks it (group_for_role keeps "user" -> Crew).
+    (FINANCE, "user", "Purchase order finance: every PO, vendor invoices and payments.", [
+        "dashboard.view",
+        "timesheet.view",
+        "approvals.view",
+        "time_off.view",
+        "purchase_orders.view", "purchase_orders.view_all", "purchase_orders.finance",
+        "purchase_orders.manage_vendors",
     ]),
 ]
 # New members land in this group unless someone picks another.

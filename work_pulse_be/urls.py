@@ -55,6 +55,7 @@ urlpatterns = [
 
     # Notifications (the bell)
     path("api/", include("notifications.urls")),
+    path("api/", include("purchase_orders.urls")),
 ]
 
 if settings.DEBUG:

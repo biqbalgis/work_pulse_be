@@ -1,9 +1,14 @@
+from django.db import IntegrityError, transaction
 from rest_framework import viewsets, permissions, serializers, filters
+from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.response import Response
+from .codes import CODE_RULES, suggest_client_code
 from .models import Client
 from .serializers import ClientSerializer
 from core.utils.logger import log_activity
 from workspaces.models import WorkspaceMember
-from user_permissions.drf import ActionPermissions, require
+from user_permissions.drf import ActionPermissions, has_any, require
 
 class ClientViewSet(viewsets.ModelViewSet):
     serializer_class = ClientSerializer
@@ -26,8 +31,8 @@ class ClientViewSet(viewsets.ModelViewSet):
         "destroy": "You don't have permission to delete clients.",
     }
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ['name', 'workspace__name', 'contact_info']
-    ordering_fields = ['name', 'workspace__name', 'contact_info', 'created_at']
+    search_fields = ['name', 'code', 'workspace__name', 'contact_info']
+    ordering_fields = ['name', 'code', 'workspace__name', 'contact_info', 'created_at']
 
     def paginate_queryset(self, queryset):
         if self.request.query_params.get('pagination') == 'false':
@@ -54,14 +59,46 @@ class ClientViewSet(viewsets.ModelViewSet):
 
         return queryset
 
+    def _create_workspace_id(self):
+        member = WorkspaceMember.objects.filter(user=self.request.user, is_active=True).first()
+        return member.workspace_id if member else None
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        if getattr(self, "action", None) == "create":
+            context["workspace_id"] = self._create_workspace_id()
+        return context
+
     def perform_create(self, serializer):
         user = self.request.user
         member = WorkspaceMember.objects.filter(user=user, is_active=True).first()
         if not member:
             raise serializers.ValidationError("User is not part of any workspace.")
         require(user, member.workspace_id, "clients.add", "You don't have permission to add clients.")
-        instance = serializer.save(workspace=member.workspace)
+        typed_code = serializer.validated_data.get("code")
+        # Two clients saved at the same moment can't take the same code (unique per workspace): a made-up code is
+        # made again; a typed one that was just taken is reported.
+        for attempt in range(3):
+            try:
+                with transaction.atomic():
+                    instance = serializer.save(workspace=member.workspace)
+                break
+            except IntegrityError:
+                if typed_code or attempt == 2:
+                    raise serializers.ValidationError({"code": [f"Code {typed_code or ''} was just taken. Try another."]})
+                serializer.validated_data["code"] = ""
         log_activity(user, "CREATE", "Client", instance.id, request=self.request)
+
+    @action(detail=False, methods=["get"], url_path="suggest-code")
+    def suggest_code(self, request):
+        """The code a client with this name would get: ?name=...&exclude=<client id, when editing>."""
+        workspace_id = request.query_params.get("workspace") or self._create_workspace_id()
+        if not request.user.is_superuser and not has_any(
+                request.user, workspace_id, ("clients.add", "clients.edit")):
+            raise PermissionDenied("You don't have permission to add clients.")
+        name = request.query_params.get("name", "")
+        code = suggest_client_code(name, workspace_id, exclude_client_id=request.query_params.get("exclude") or None)
+        return Response({"code": code, "rules": CODE_RULES})
 
     def perform_destroy(self, instance):
         log_activity(self.request.user, "DELETE", "Client", instance.id,request=self.request)
