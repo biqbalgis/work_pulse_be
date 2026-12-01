@@ -168,6 +168,9 @@ def submit(po, user):
     po.save(update_fields=["status", "submitted_at", "rejected_by", "rejected_at", "rejection_reason", "updated_at"])
     services.log_event(po, user, POEvent.SUBMITTED, before, po.status,
                        note="Resubmitted" if before == PurchaseOrder.REJECTED else "")
+    # Raised by an approver: approved straight away (no one else is asked).
+    if services.approves_own(po, user):
+        return approve(po, user, note="Approved automatically: raised by an approver", own=True)
     notify_po(po, user, Notification.PO_SUBMITTED)
     return po
 
@@ -186,13 +189,15 @@ def withdraw(po, user):
 
 
 @transaction.atomic
-def approve(po, user, note=""):
-    """Approve the PO and give it its number. All or nothing."""
+def approve(po, user, note="", own=False):
+    """Approve the PO and give it its number. All or nothing. `own`: an approver's own PO, approved as they submit
+    it (submit() decides that; the approve endpoint never passes it)."""
     po = _locked(po)
     problem = _status_problem(po, PurchaseOrder.SUBMITTED)
     if problem:
         raise WorkflowError(f"{problem} Only a submitted PO can be approved.")
-    _allowed(po, user, "approve", services.approve_refusal(po, user))
+    if not (own and services.approves_own(po, user)):
+        _allowed(po, user, "approve", services.approve_refusal(po, user))
     check_ready(po)
 
     now = timezone.now()

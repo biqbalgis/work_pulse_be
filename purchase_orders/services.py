@@ -59,6 +59,11 @@ def may_decide(po, user):
     return po.requested_by_id != user.pk or has_perm(user, ws, "team.manage_permissions")
 
 
+def approves_own(po, user):
+    """Is `user` an approver submitting their own PO? Then it is approved as it is submitted (no approval step)."""
+    return po.requested_by_id == user.pk and can(user, po.workspace_id, "purchase_orders.approve")
+
+
 def approve_refusal(po, user, verb="approve"):
     """Why `user` may not approve / reject `po`, in words."""
     if not can(user, po.workspace_id, "purchase_orders.approve"):
@@ -78,6 +83,8 @@ def allowed_actions(po, user):
         "edit": editable,
         "delete": po.status == PurchaseOrder.DRAFT and (own or user.is_superuser),
         "submit": editable,
+        # Submitting approves it at once (an approver's own PO): the app says "Approve" instead of "Submit".
+        "submit_approves": editable and approves_own(po, user),
         "withdraw": po.status == PurchaseOrder.SUBMITTED and (own or user.is_superuser),
         "approve": po.status == PurchaseOrder.SUBMITTED and may_approve,
         "reject": po.status == PurchaseOrder.SUBMITTED and may_approve,
