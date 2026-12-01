@@ -20,7 +20,7 @@ from notifications.notify import notify
 from user_permissions.access import has_perm
 from workspaces.models import WorkspaceMember
 
-from . import services
+from . import documents, services
 from .models import POEvent, PONumberSequence, PurchaseOrder
 
 
@@ -33,8 +33,12 @@ class WorkflowError(Exception):
 
 
 # ── Numbers ───────────────────────────────────────────────────────────────────
+# Every equipment PO is numbered in one series per year: 26-EQUP-00001, 26-EQUP-00002, ...
+EQUIPMENT_KEY = "EQUP"
+
+
 def number_key(po):
-    """The middle part of the PO number: the project client's code, or the primary equipment's Equipment ID."""
+    """The middle part of the PO number: the project client's code, or "EQUP" for every equipment PO."""
     if po.kind == PurchaseOrder.KIND_PROJECT:
         client = po.project.client if po.project_id else None
         if client is None:
@@ -42,10 +46,7 @@ def number_key(po):
         if not client.code:
             raise WorkflowError(f"The client {client.name} has no code. Add one on the Clients page first.")
         return client.code
-    equipment = po.primary_equipment
-    if equipment is None:
-        raise WorkflowError("Choose the equipment this PO is for.")
-    return equipment.equipment_id
+    return EQUIPMENT_KEY
 
 
 def next_po_number(po, when=None):
@@ -149,7 +150,7 @@ def check_ready(po):
     inactive = [str(line.equipment) for line in lines if line.equipment_id and not line.equipment.is_active]
     if inactive:
         raise WorkflowError(f"This equipment is no longer in use: {', '.join(inactive)}.")
-    number_key(po)  # the client code / Equipment ID the number will need
+    number_key(po)  # project POs: the client code the number will need
 
 
 @transaction.atomic
@@ -204,7 +205,8 @@ def approve(po, user, note=""):
                            "status", "approved_by", "approved_at", "updated_at"])
     services.log_event(po, user, POEvent.APPROVED, PurchaseOrder.SUBMITTED, po.status,
                        note=f"PO number {po.po_number}" + (f". {note}" if note else ""))
-    # Phase 3: the final PDF is made and stored here, inside this transaction.
+    # The PDF as approved, kept in the documents bucket under the PO number (never blocks the approval).
+    documents.store_po_pdf(po, user)
     notify_po(po, user, Notification.PO_APPROVED)
     return po
 

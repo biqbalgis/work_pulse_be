@@ -8,9 +8,15 @@ Purchase order API (docs/PO_TRACKING_PLAN.md):
     /api/purchase-orders/<id>/history/     what happened to it (finance-only events for finance)
     /api/purchase-orders/<id>/submit|withdraw|approve|reject|cancel|close/   the approval steps (POST)
     /api/purchase-orders/summary/          the caller's counts (theirs by status, waiting for their approval)
+    /api/purchase-orders/<id>/pdf/         the PO as a PDF (kept at approval; drafts made on the fly)
+    /api/purchase-orders/<id>/documents/   its attachments;  /api/po-documents/<id>/download/  one of them
 """
 
+import io
+
 from django.db.models import Count, Q
+from django.http import FileResponse, Http404
+from rest_framework.views import APIView
 from rest_framework import permissions, serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
@@ -20,8 +26,9 @@ from user_permissions.access import workspaces_with
 from user_permissions.drf import ActionPermissions, request_workspace_id, require
 from workspaces.models import WorkspaceMember
 
+from . import documents as po_documents
 from . import services, workflow
-from .models import Equipment, POEvent, PurchaseOrder, Vendor
+from .models import Equipment, PODocument, POEvent, PurchaseOrder, Vendor
 from .serializers import (
     EquipmentSerializer, POEventSerializer, PurchaseOrderListSerializer, PurchaseOrderSerializer, VendorSerializer,
 )
@@ -327,9 +334,45 @@ class PurchaseOrderViewSet(_NoPaginationOnRequest, viewsets.ModelViewSet):
         })
 
     @action(detail=True, methods=["get"])
+    def pdf(self, request, pk=None):
+        """The PO as a PDF: the copy kept at approval for a numbered PO, a DRAFT made on the fly otherwise."""
+        po = self.get_object()
+        content, filename = po_documents.po_pdf(po, request.user)
+        return FileResponse(io.BytesIO(content), as_attachment=True, filename=filename, content_type="application/pdf")
+
+    @action(detail=True, methods=["get"])
+    def documents(self, request, pk=None):
+        """The PO's attachments (the approved PDF, ...); finance-only files only for finance."""
+        po = self.get_object()
+        files = PODocument.objects.filter(purchase_order=po).select_related("uploaded_by")
+        if not services.is_finance(request.user, po.workspace_id):
+            files = files.filter(is_finance=False)
+        return Response([po_documents.document_json(document) for document in files])
+
+    @action(detail=True, methods=["get"])
     def history(self, request, pk=None):
         po = self.get_object()
         events = po.events.select_related("actor")
         if not services.is_finance(request.user, po.workspace_id):
             events = events.filter(is_finance=False)
         return Response(POEventSerializer(events, many=True).data)
+
+
+class PODocumentDownloadView(APIView):
+    """GET /api/po-documents/<id>/download/ — one attachment, for anyone who can see its PO (finance files: finance)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, pk):
+        document = PODocument.objects.select_related("purchase_order").filter(pk=pk).first()
+        if document is None or not services.visible_purchase_orders(request.user).filter(
+                pk=document.purchase_order_id).exists():
+            raise Http404
+        if document.is_finance and not services.is_finance(request.user, document.purchase_order.workspace_id):
+            raise Http404
+        try:
+            handle = document.file.open("rb")
+        except Exception:  # noqa: BLE001
+            return Response({"error": "That file couldn't be read from storage. Please try again."}, status=502)
+        return FileResponse(handle, as_attachment=True, filename=document.original_name or "document",
+                            content_type=document.content_type or "application/octet-stream")

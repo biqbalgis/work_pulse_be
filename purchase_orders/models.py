@@ -2,7 +2,7 @@
 Purchase orders (POs): raised for equipment (from the PO equipment list) or for a project, approved by someone with
 "Approve / reject purchase orders", and only then given a number:
 
-    equipment PO   26-24530023-00001   (year approved - Equipment ID of the primary equipment - sequence)
+    equipment PO   26-EQUP-00001       (year approved - "EQUP" - sequence: one series for all equipment POs)
     project PO     26-CNRL-00001       (year approved - the project client's code - sequence)
 
 Status: draft -> submitted -> approved -> closed, with rejected (back to the requester) and cancelled.
@@ -33,7 +33,7 @@ class Equipment(SoftDeleteModel):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     workspace = models.ForeignKey("workspaces.Workspace", on_delete=models.CASCADE, related_name="po_equipment")
     # The company's own ID, e.g. "24530023": capitals, digits and dashes. Unique in the workspace, deleted equipment
-    # included (it is part of PO numbers).
+    # included (IDs come from the company's equipment system and are never reused).
     equipment_id = models.CharField(max_length=30)
     name = models.CharField(max_length=255)
     category = models.CharField(max_length=100, blank=True, default="")
@@ -127,7 +127,7 @@ class PurchaseOrder(SoftDeleteModel):
 
     project = models.ForeignKey("projects.Project", on_delete=models.PROTECT, null=True, blank=True,
                                 related_name="purchase_orders")
-    # Equipment POs: whose Equipment ID goes in the PO number (one of the lines' equipment; the first by default).
+    # Equipment POs: the main equipment (the first line's), shown in lists and searches.
     primary_equipment = models.ForeignKey(Equipment, on_delete=models.PROTECT, null=True, blank=True,
                                           related_name="primary_on_purchase_orders")
     title = models.CharField(max_length=255, blank=True, default="")
@@ -281,10 +281,13 @@ def _safe(name):
 
 
 def po_document_path(instance, filename):
-    """purchase_orders/<PO UUID>/<type>_<time>_<file>, inside the bucket's folder (AWS_DOCUMENTS_PREFIX)."""
+    """purchase_orders/<PO number>/<type>_<time>_<file>, inside the bucket's folder (AWS_DOCUMENTS_PREFIX). A PO
+    without a number yet (draft attachments) uses its UUID as the folder name."""
     stamp = timezone.now().strftime("%Y%m%d-%H%M%S")
     doc_type = (instance.doc_type or "attachment").replace("_", "-")
-    return f"purchase_orders/{instance.purchase_order_id}/{doc_type}_{stamp}_{_safe(os.path.basename(filename))}"
+    po = instance.purchase_order
+    folder = _safe(po.po_number) if po.po_number else str(po.id)
+    return f"purchase_orders/{folder}/{doc_type}_{stamp}_{_safe(os.path.basename(filename))}"
 
 
 class PODocument(SoftDeleteModel):

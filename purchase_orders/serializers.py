@@ -3,7 +3,7 @@ from datetime import date
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Q, Sum
+from django.db.models import Sum
 from rest_framework import serializers
 
 from projects.models import Project
@@ -44,11 +44,6 @@ class EquipmentSerializer(serializers.ModelSerializer):
         if not EQUIPMENT_ID.match(value):
             raise serializers.ValidationError(
                 "Use up to 30 letters, digits and dashes for the Equipment ID, e.g. 24530023.")
-        if self.instance is not None and value != self.instance.equipment_id and \
-                PurchaseOrder.all_objects.filter(Q(primary_equipment=self.instance) | Q(lines__equipment=self.instance))\
-                .exclude(po_number="").exists():
-            raise serializers.ValidationError(
-                f"Equipment ID {self.instance.equipment_id} is in approved PO numbers, so it can't be changed.")
         workspace_id = _workspace_id(self)
         other = Equipment.all_objects.filter(workspace_id=workspace_id, equipment_id=value)
         if self.instance is not None:
