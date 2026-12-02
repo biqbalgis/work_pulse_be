@@ -7,7 +7,7 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework.throttling import AnonRateThrottle
+from .throttles import ForgotPasswordEmailThrottle, ForgotPasswordIPThrottle, LoginEmailThrottle, LoginIPThrottle
 from rest_framework_simplejwt.token_blacklist.models import OutstandingToken, BlacklistedToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 
@@ -131,13 +131,35 @@ class UserViewSet(viewsets.ModelViewSet):
         actor = self.request.user
         if actor.is_superuser:
             return
+        if target.is_superuser:
+            raise PermissionDenied("Only a superuser can change a superuser's account.")
         workspace_id = self.permission_workspace_of(target)
         if target.pk == actor.pk and self.action in ("destroy", "toggle_active"):
             raise PermissionDenied("You can't remove or deactivate your own account.")
+        if target.pk == actor.pk:
+            return
         from user_permissions.models import UserPermission
-        is_admin = UserPermission.objects.filter(user=target, workspace_id=workspace_id, group__is_system=True).exists()
-        if is_admin and target.pk != actor.pk and not has_perm(actor, workspace_id, "team.manage_permissions"):
+        # An account is global: being an administrator in ANY organization protects it, and the caller needs
+        # "Manage permissions" in each of those organizations (not only in the one this request is checked in).
+        admin_of = set(UserPermission.objects.filter(user=target, group__is_system=True)
+                       .values_list("workspace_id", flat=True))
+        if any(not has_perm(actor, ws, "team.manage_permissions") for ws in admin_of):
             raise PermissionDenied("Only someone who manages permissions can change an administrator.")
+        # Accounts that also belong to another organization can only be changed by a superuser.
+        if WorkspaceMember.objects.filter(user=target).exclude(workspace_id=workspace_id).exists():
+            raise PermissionDenied("This user also belongs to another organization. Ask a superuser.")
+
+    def _guard_email_change(self, target, new_email):
+        """The login email is how an account is recovered (forgot password): changing someone else's needs
+        "Manage permissions", so "Edit users" alone can't take an account over."""
+        actor = self.request.user
+        if not new_email or new_email.strip().lower() == (target.email or "").lower():
+            return False
+        if actor.is_superuser or target.pk == actor.pk:
+            return True
+        if not has_perm(actor, self.permission_workspace_of(target), "team.manage_permissions"):
+            raise PermissionDenied("Only someone who manages permissions can change another user's email.")
+        return True
 
     def paginate_queryset(self, queryset):
         if self.request.query_params.get('pagination') == 'false':
@@ -307,15 +329,21 @@ class UserViewSet(viewsets.ModelViewSet):
         self._guard_administrator(serializer.instance)
         # Ensure username always matches email
         email = serializer.validated_data.get("email")
+        email_changed = self._guard_email_change(serializer.instance, email)
         if email:
             serializer.validated_data["username"] = email.lower()
 
         instance = serializer.save()
+        if email_changed and instance.pk != self.request.user.pk:
+            # Sessions opened under the old email end: whoever had them has to sign in again.
+            _blacklist_all_tokens_for(instance, request=self.request)
         log_activity(self.request.user, "UPDATE", "User", instance.id, request=self.request)
 
 
 class EmailLoginView(TokenObtainPairView):
     serializer_class = EmailTokenObtainPairSerializer
+    # Brute force / credential stuffing: limited per client IP and per email (users/throttles.py).
+    throttle_classes = [LoginIPThrottle, LoginEmailThrottle]
 
 
 class RegisterView(generics.CreateAPIView):
@@ -354,9 +382,6 @@ class RegisterView(generics.CreateAPIView):
             log_activity(new_user, "REGISTER", "User", new_user.id, request=self.request)
 
 
-class ForgotPasswordThrottle(AnonRateThrottle):
-    scope = "forgot_password"
-
 
 class ForgotPasswordView(APIView):
     """
@@ -369,7 +394,7 @@ class ForgotPasswordView(APIView):
     """
 
     permission_classes = [permissions.AllowAny]
-    throttle_classes = [ForgotPasswordThrottle]
+    throttle_classes = [ForgotPasswordIPThrottle, ForgotPasswordEmailThrottle]
     GENERIC_MESSAGE = "If an account exists for that email, we've sent password reset instructions."
 
     def post(self, request):
@@ -436,6 +461,9 @@ class ChangePasswordView(APIView):
         user = request.user
         user.set_password(serializer.validated_data["new_password"])
         user.save(update_fields=["password"])
+        # Sessions opened with the old password end (a stolen refresh token stops working); the access token
+        # this browser holds keeps working until it expires, then the user signs in with the new password.
+        _blacklist_all_tokens_for(user, request=request)
 
         log_activity(user, "PASSWORD_CHANGE", "User", user.id, request=request)
 

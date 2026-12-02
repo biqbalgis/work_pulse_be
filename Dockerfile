@@ -61,9 +61,13 @@ RUN mkdir -p /app/staticfiles /app/media && chown -R appuser:appuser /app
 # Switch to non-root user
 USER appuser
 
-# Collect static files (using a dummy secret key for build process)
-# Note: We do this here so the image is ready to serve static files
-RUN SECRET_KEY=dummy-build-key python manage.py collectstatic --noinput
+# Collect static files. .env is not in the image (.dockerignore): the real settings come from the container's
+# environment at run time, so the build passes throwaway values for the settings that have no default.
+RUN SECRET_KEY=dummy-build-key DEBUG=False \
+    DB_NAME=build DB_USER=build DB_PASSWORD=build DB_HOST=localhost DB_PORT=5432 \
+    MSGRAPH_CLIENT_ID=build MSGRAPH_TENANT_ID=build MSGRAPH_CLIENT_SECRET=build MSGRAPH_USER_ID=build \
+    DEFAULT_FROM_EMAIL=build@example.com \
+    python manage.py collectstatic --noinput
 
 # Expose port
 EXPOSE 8000

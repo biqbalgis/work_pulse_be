@@ -4,11 +4,16 @@ from django.db.models import Count, IntegerField, OuterRef, Prefetch, Subquery
 from django.db.models.functions import Coalesce
 from .models import Workspace, WorkspaceMember
 from .serializers import WorkspaceSerializer, WorkspaceMemberSerializer
-from core.utils.logger import log_activity
 from .permissions import ADMIN_ONLY, require_workspace_role
 from user_permissions.access import has_perm
 from user_permissions.drf import require
 from user_permissions.models import UserPermission
+
+
+
+def _active_workspace_ids(user):
+    """The organizations `user` is an active member of now (not removed, not deactivated)."""
+    return WorkspaceMember.objects.filter(user=user, is_active=True).values("workspace_id")
 
 
 class WorkspaceViewSet(viewsets.ModelViewSet):
@@ -42,7 +47,9 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
         if user.is_superuser:
             qs = base_queryset
         else:
-            qs = base_queryset.filter(members__user=user)
+            # Only organizations they are an active member of now (a join through `members` would also match a
+            # removed or deactivated membership, which the default manager doesn't filter on a join).
+            qs = base_queryset.filter(id__in=_active_workspace_ids(user))
 
         # Optional filters
         name = self.request.query_params.get('name')
@@ -56,23 +63,9 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
-        user = self.request.user
-        # New workspaces are made by superusers or by existing workspace admins; a plain member (or anyone else)
-        # cannot spawn a workspace and thereby become an admin.
-        if not user.is_superuser and not WorkspaceMember.objects.filter(
-            user=user, role="admin", is_active=True
-        ).exists():
-            raise PermissionDenied("Only an admin can create a workspace.")
-        workspace = serializer.save(created_by=user)
-
-        # Automatically make the creator an admin
-        WorkspaceMember.objects.create(
-            workspace=workspace,
-            user=user,
-            role='admin'
-        )
-        log_activity(user, "CREATE", "Workspace", workspace.id, request=self.request)
-        return workspace
+        # Nobody creates organizations (workspaces) through the app, superusers included: the organizations are set
+        # up once, outside the app. Creating one would also make its creator the admin of a new tenant.
+        raise PermissionDenied("New organizations can't be created.")
 
     def perform_update(self, serializer):
         require(self.request.user, serializer.instance.id, "organization.edit",
@@ -105,7 +98,7 @@ class WorkspaceMemberViewSet(viewsets.ModelViewSet):
         else:
             # Normal users see only their workspace
             qs = WorkspaceMember.objects.filter(
-                workspace__members__user=self.request.user,
+                workspace_id__in=_active_workspace_ids(self.request.user),
                 is_deleted=False,
                 is_active=True
             )
@@ -134,9 +127,19 @@ class WorkspaceMemberViewSet(viewsets.ModelViewSet):
     # Writes need the "Users" permissions in the member's workspace (user_permissions.catalog). A member's role
     # follows their permission group, changed through /api/user-permissions/, never here.
     def perform_create(self, serializer):
+        actor = self.request.user
         workspace = serializer.validated_data["workspace"]
-        require(self.request.user, workspace.id, "team.add", "You don't have permission to add members.")
-        serializer.save()
+        target = serializer.validated_data["user"]
+        require(actor, workspace.id, "team.add", "You don't have permission to add members.")
+        # A member's role picks their permission group (the post_save signal): anything above a plain user needs
+        # "Manage permissions", the same rule as adding a user through RegisterView.
+        role = serializer.validated_data.get("role") or "user"
+        if role != "user" and not has_perm(actor, workspace.id, "team.manage_permissions"):
+            raise PermissionDenied("Only someone who manages permissions can add a member with this role.")
+        # Accounts are not pulled in from another organization (their account would then be editable from here).
+        if not actor.is_superuser and WorkspaceMember.objects.filter(user=target).exclude(workspace=workspace).exists():
+            raise PermissionDenied("This user belongs to another organization.")
+        serializer.save(role=role, created_by=actor)
 
     def perform_update(self, serializer):
         member = serializer.instance

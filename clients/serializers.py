@@ -12,6 +12,8 @@ class ClientSerializer(serializers.ModelSerializer):
     class Meta:
         model = Client
         fields = ['id', 'workspace', 'name', 'code', 'code_locked', 'contact_info', 'created_at']
+        # Set from the caller's workspace on create (ClientViewSet.perform_create); a client never moves.
+        read_only_fields = ['workspace']
         # The (workspace, code) uniqueness is checked in validate_code (with a readable message); DRF's own
         # unique-together check would make `code` required.
         validators = []

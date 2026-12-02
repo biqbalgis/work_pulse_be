@@ -17,6 +17,20 @@ class ProjectSerializer(serializers.ModelSerializer):
         # Archiving goes through POST /projects/<id>/archive/ and /restore/, never a plain edit.
         read_only_fields = ["created_by", "workspace", "archived_at", "archived_by"]
 
+    def validate_client(self, client):
+        # Only a client of the project's own organization (an edit), or of one the caller belongs to (a new project):
+        # never another organization's client picked by id.
+        if client is None:
+            return client
+        user = self.context['request'].user
+        if self.instance is not None:
+            ok = client.workspace_id == self.instance.workspace_id
+        else:
+            ok = user.is_superuser or user.memberships.filter(workspace_id=client.workspace_id, is_active=True).exists()
+        if not ok:
+            raise serializers.ValidationError("Choose a client of this organization.")
+        return client
+
     def get_archived_by_name(self, obj):
         user = obj.archived_by
         return (user.get_full_name() or user.email) if user else ""

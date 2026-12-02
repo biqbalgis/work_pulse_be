@@ -1,3 +1,4 @@
+from core.utils.envision_time import local_day_range
 from reports import access as report_access
 from django.db.models import Q
 from datetime import datetime, timedelta
@@ -119,6 +120,20 @@ def generate_lem_pdf(report):
     buffer.seek(0)
     return buffer
 
+# Longest date range a report may cover. A request for years of data ran past the server's 60 s timeout and tied up
+# one of the few request slots each app server has (custom and expert reports already had this limit).
+MAX_REPORT_RANGE_DAYS = 366
+
+
+def _range_problem(start, end):
+    """A 400 response when the range is backwards or longer than MAX_REPORT_RANGE_DAYS, else None."""
+    if end < start:
+        return Response({"error": "The end date is before the start date."}, status=400)
+    if (end - start).days + 1 > MAX_REPORT_RANGE_DAYS:
+        return Response({"error": f"Choose a date range of at most {MAX_REPORT_RANGE_DAYS} days."}, status=400)
+    return None
+
+
 class WeeklyPayrollReport(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -132,6 +147,8 @@ class WeeklyPayrollReport(APIView):
 
         from_date = datetime.strptime(from_date, "%Y-%m-%d").date()
         to_date = datetime.strptime(to_date, "%Y-%m-%d").date()
+        if (bad := _range_problem(from_date, to_date)):
+            return bad
 
         # Active projects only
         active_project_ids = Project.objects.filter(is_active=True).values_list("id", flat=True)
@@ -139,7 +156,7 @@ class WeeklyPayrollReport(APIView):
         # Aggregate hours by user across the whole week
         weekly_entries = (
             report_access.scope(TimeEntry.objects.filter(
-                start_time__date__range=[from_date, to_date],
+                **local_day_range("start_time", from_date, to_date),
                 project_id__in=active_project_ids
             ), request.user, "reports.payroll_export")
             .values("user_id", "user__first_name", "user__last_name")
@@ -178,6 +195,8 @@ class DailyRTOTReport(APIView):
 
         from_date = datetime.strptime(from_date, "%Y-%m-%d").date()
         to_date = datetime.strptime(to_date, "%Y-%m-%d").date()
+        if (bad := _range_problem(from_date, to_date)):
+            return bad
 
         user = request.user
 
@@ -192,7 +211,7 @@ class DailyRTOTReport(APIView):
         # 3) Base query
         base_query = TimeEntry.objects.filter(
             # id__in=approved_ids,
-            start_time__date__range=[from_date, to_date],
+            **local_day_range("start_time", from_date, to_date),
             project_id__in=active_ids
         )
 
@@ -258,7 +277,7 @@ class DailyDetailView(APIView):
 
 
         # Fetch ALL entries for that date (someone else's only where the caller may open reports)
-        day_entries = TimeEntry.objects.filter(user_id=employee_id, start_time__date=date)
+        day_entries = TimeEntry.objects.filter(user_id=employee_id, **local_day_range("start_time", date))
         if str(employee_id) != str(request.user.id):
             day_entries = report_access.scope(day_entries, request.user, "reports.view")
         entries = list(day_entries.select_related("project", "job_title").order_by("start_time"))
@@ -343,11 +362,13 @@ class EmployeePayrollDashboard(APIView):
         else:
             start = datetime.strptime(start, "%Y-%m-%d").date()
             end = datetime.strptime(end, "%Y-%m-%d").date()
+            if (bad := _range_problem(start, end)):
+                return bad
 
         # Fetch only APPROVED items
         items = report_access.scope(TimeEntryApprovalItem.objects.filter(
             approval__status="approved",
-            time_entry__start_time__date__range=[start, end]
+            **local_day_range("time_entry__start_time", start, end)
         ), request.user, "reports.payroll_export", "time_entry__workspace_id").select_related(
             "time_entry__user", "time_entry__project")
 
@@ -401,7 +422,7 @@ class DailyWorkReportView(APIView):
         except ValueError:
             return Response({"error": "Invalid date format. Use YYYY-MM-DD"}, status=400)
 
-        filters = {"start_time__date": date}
+        filters = local_day_range("start_time", date)
         if workspace_id:
             filters["workspace_id"] = workspace_id
         if project_id:
@@ -454,7 +475,7 @@ class DailyDetailView(APIView):
         date = datetime.strptime(date, "%Y-%m-%d").date()
 
         # Fetch ALL entries for that date (someone else's only where the caller may open reports)
-        day_entries = TimeEntry.objects.filter(user_id=employee_id, start_time__date=date)
+        day_entries = TimeEntry.objects.filter(user_id=employee_id, **local_day_range("start_time", date))
         if str(employee_id) != str(request.user.id):
             day_entries = report_access.scope(day_entries, request.user, "reports.view")
         entries = list(day_entries.select_related("project", "job_title").order_by("start_time"))
@@ -539,11 +560,13 @@ class EmployeePayrollDashboard(APIView):
         else:
             start = datetime.strptime(start, "%Y-%m-%d").date()
             end = datetime.strptime(end, "%Y-%m-%d").date()
+            if (bad := _range_problem(start, end)):
+                return bad
 
         # Fetch only APPROVED items
         items = report_access.scope(TimeEntryApprovalItem.objects.filter(
             approval__status="approved",
-            time_entry__start_time__date__range=[start, end]
+            **local_day_range("time_entry__start_time", start, end)
         ), request.user, "reports.payroll_export", "time_entry__workspace_id").select_related(
             "time_entry__user", "time_entry__project")
 
@@ -614,9 +637,11 @@ class DailyWorkReportView(APIView):
                 return Response({"error": "Either 'date' or 'from' and 'to' parameters are required"}, status=400)
         except ValueError:
             return Response({"error": "Invalid date format. Use YYYY-MM-DD"}, status=400)
+        if (bad := _range_problem(start_date, end_date)):
+            return bad
 
         # Base filter
-        filters = {"start_time__date__range": [start_date, end_date]}
+        filters = local_day_range("start_time", start_date, end_date)
         if workspace_id:
             filters["workspace_id"] = workspace_id
         if project_id:
@@ -764,6 +789,11 @@ class DailyWorkReportView(APIView):
         project_obj = None
         if project_id:
             project_obj = Project.objects.filter(id=project_id).first()
+            if project_obj is None:
+                return Response({"error": "Project not found."}, status=404)
+            # The LEM below is written into this project: it must be one the caller may report on (not another
+            # organization's project picked by id).
+            report_access.require_project(request.user, project_obj, "reports.view")
 
         existing_lem = LEMReport.objects.filter(
             project=project_obj,
@@ -818,6 +848,8 @@ class LEMReportGenerationView(APIView):
             end_date = datetime.strptime(to_date_str, "%Y-%m-%d").date()
         except ValueError:
             return Response({"error": "Invalid date format. Use YYYY-MM-DD"}, status=400)
+        if (bad := _range_problem(start_date, end_date)):
+            return bad
 
         try:
             project = Project.objects.get(id=project_id)
@@ -845,7 +877,7 @@ class LEMReportGenerationView(APIView):
         
         all_time_entries = TimeEntry.objects.filter(
             project_id=project_id,
-            start_time__date__range=[start_date, end_date]
+            **local_day_range("start_time", start_date, end_date)
         ).select_related('user', 'job_title').prefetch_related('asset_usages__asset')
 
         entries_by_date = {}
@@ -972,7 +1004,7 @@ class LEMDailyReportView(APIView):
             TimeEntry.objects
             .filter(
                 project_id=project_id,
-                start_time__date=report_date
+                **local_day_range("start_time", report_date)
             )
             .select_related("user", "job_title")
             .prefetch_related("asset_usages__asset")
@@ -1079,29 +1111,16 @@ class LEMCostingReportView(APIView):
         # 1. Identify Users working on this Project on this Date
         daily_entries = TimeEntry.objects.filter(
             project_id=project_id,
-            start_time__date=report_date
+            **local_day_range("start_time", report_date)
         ).select_related("user", "job_title")
 
         user_ids_on_day = daily_entries.values_list("user_id", flat=True).distinct()
         
         report_rows = []
         
-        # Calculate Week Start (Monday)
-        weekday_idx = report_date.weekday() # 0=Mon, 6=Sun
-        days_since_monday = weekday_idx
-        monday_date = report_date - timedelta(days=days_since_monday)
-        
-        # Fetch M-F entries for relevant users (Global)
-        week_entries_qs = TimeEntry.objects.filter(
-            user_id__in=user_ids_on_day,
-            start_time__date__range=[monday_date, monday_date + timedelta(days=4)], # Mon-Fri
-        )
-        
-        user_weekly_hours = {}
-        for e in week_entries_qs:
-            dur = e.duration / 60.0
-            user_weekly_hours[e.user_id] = user_weekly_hours.get(e.user_id, 0.0) + dur
-            
+        # Hours are split by the shared pay rules (core.utils.pay_rules, via CostCalculator): no weekly rule, so the
+        # week's other entries are not needed.
+
         # 2. Iterate Users
         users = User.objects.filter(id__in=user_ids_on_day)
         
@@ -1111,9 +1130,7 @@ class LEMCostingReportView(APIView):
             # Fetch generic daily entries for THIS project to calculate its specific costs
             this_project_entries = [e for e in daily_entries if e.user_id == user.id]
             
-            weekly_sum = user_weekly_hours.get(user.id, 0.0)
-            
-            cost_map = calculator.calculate_daily_cost_for_user(this_project_entries, weekly_sum)
+            cost_map = calculator.calculate_daily_cost_for_user(this_project_entries, None)
             if not project.billable:
                 # Non-billable project: hours only, no costs.
                 for data in cost_map.values():
@@ -1201,6 +1218,8 @@ class TimeEntryExcelReportView(APIView):
             end_date = datetime.strptime(to_date_str, "%Y-%m-%d").date()
         except ValueError:
             return Response({"error": "Invalid date format. Use YYYY-MM-DD"}, status=400)
+        if (bad := _range_problem(start_date, end_date)):
+            return bad
 
         if project_id:
             project = get_object_or_404(Project, id=project_id)

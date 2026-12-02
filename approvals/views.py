@@ -1,3 +1,4 @@
+from core.utils.envision_time import local_day_range
 from datetime import datetime
 
 from django.utils import timezone
@@ -207,7 +208,7 @@ class TimeEntryApprovalViewSet(viewsets.ModelViewSet):
         # 1) Fetch unlocked time entries only (pending)
         pending_entries = TimeEntry.objects.filter(
             user=user,
-            start_time__date__range=[start_date_obj, end_date_obj],
+            **local_day_range("start_time", start_date_obj, end_date_obj),
             is_locked=False
         )
 

@@ -4,6 +4,7 @@ from datetime import datetime, time, date, timedelta
 from django.utils import timezone
 from projects.models import LaborRate, JobTitle
 from workspaces.models import Holiday
+from core.utils.pay_rules import split_entries
 
 class CostCalculator:
     def __init__(self, user, date_obj, project):
@@ -12,51 +13,19 @@ class CostCalculator:
         self.project = project
         self.rates_cache = {} # (job_title_id, condition) -> rate_obj
 
-    def get_hours_breakdown(self, daily_entries, weekly_total_before_today):
+    def get_hours_breakdown(self, daily_entries, weekly_total_before_today=None):
         """
-        Calculates Regular, Overtime, and Double Time hours for a specific day.
-        
-        Rules:
-        1. Stat Holiday: All hours are Double Time.
-        2. Sunday:
-           - If M-F worked > 40 hours: All hours are Overtime.
-           - Else: Apply Daily Rule.
-        3. Daily Rule (Mon-Sat or Sun if <40 M-F):
-           - First 8h = Reg
-           - 8h-12h = OT
-           - >12h = DT
+        Regular, Overtime and Double Time hours for these entries, by the pay rules every other part of the app uses
+        (core.utils.pay_rules): the first 8 hours a person works in a day are regular, the rest overtime; on a stat
+        holiday the first 8 hours are overtime and the rest double time. No weekly rule. The day is the person's
+        whole day (every job), so time on another project earlier that day moves where overtime starts, exactly as
+        payroll, approvals and the custom report count it. `weekly_total_before_today` is no longer used.
         """
-        is_holiday = self._is_stat_holiday()
-        is_sunday = self.date_obj.weekday() == 6
-        
-        total_hours = round(sum(e.duration for e in daily_entries) / 60.0, 2)
-        
-        reg_hours = 0.0
-        ot_hours = 0.0
-        dt_hours = 0.0
-
-        if is_holiday:
-            dt_hours = total_hours
-        elif is_sunday and weekly_total_before_today >= 40:
-            ot_hours = total_hours
-        else:
-            # Daily Rule
-            if total_hours > 12:
-                dt_hours = total_hours - 12
-                ot_hours = 4 # (12-8)
-                reg_hours = 8
-            elif total_hours > 8:
-                ot_hours = total_hours - 8
-                reg_hours = 8
-            else:
-                reg_hours = total_hours
-
-        return {
-            "reg": reg_hours,
-            "ot": ot_hours,
-            "dt": dt_hours,
-            "total": total_hours
-        }
+        splits = split_entries(daily_entries)
+        reg = sum((s.rt for s in splits.values()), Decimal("0"))
+        ot = sum((s.ot for s in splits.values()), Decimal("0"))
+        dt = sum((s.dt for s in splits.values()), Decimal("0"))
+        return {"reg": float(reg), "ot": float(ot), "dt": float(dt), "total": float(reg + ot + dt)}
 
     def calculate_cost(self, breakdown, job_title):
         """
@@ -122,41 +91,12 @@ class CostCalculator:
         if not user_entries:
             return {}
 
-        breakdown = self.get_hours_breakdown(user_entries, weekly_total_before_today)
-        
-        # We need to calculate cost per Job Title if they switch roles?
-        # Implementation Plan said "Iterate users". 
-        # If user has multiple roles in a day, we might need to split.
-        # But `LaborRate` is by JobTitle.
-        # So we should group entries by Job Title first? 
-        # The prompt table "Title" column implies rates are per title.
-        
-        # Refined Logic:
-        # Group entries by Job Title.
-        # But wait, the "Daily Rule" (8/12) applies to the *User's Total Hours*, not per job title.
-        # Example: 
-        #   Job A: 6 hours
-        #   Job B: 4 hours
-        #   Total: 10 hours -> 8 Reg, 2 OT.
-        #   Which job gets the OT?
-        #   Usually, OT is applied to the later hours. 
-        #   Or simpler: Pro-rate?
-        #   Let's use a "Bucket" approach. Fill Reg bucket first, then OT.
-        
-        # Sort entries by start time.
+        # Each entry's own Regular / Overtime / Double Time hours, by the shared pay rules (core.utils.pay_rules).
+        splits = split_entries(user_entries)
         sorted_entries = sorted(user_entries, key=lambda x: x.start_time)
-        
         total_cost = Decimal(0.0)
-        
-        # We need to know which rate applies to which chunk of time.
-        # Let's track consumed hours against the breakdown limits.
-        
-        remaining_reg = breakdown['reg']
-        remaining_ot = breakdown['ot']
-        remaining_dt = breakdown['dt']
-        
         job_title_breakdowns = {} # {job_title_name: {reg: 0, ot: 0, dt: 0, cost: 0, rate: 0}}
-        
+
         for entry in sorted_entries:
             duration = entry.duration / 60.0
             job_title = entry.job_title
@@ -166,35 +106,9 @@ class CostCalculator:
             rate_obj = self._get_rate_for_entry(entry)
             if not rate_obj: continue
             
-            # Allocate duration to Reg/OT/DT buckets
-            entry_reg = 0.0
-            entry_ot = 0.0
-            entry_dt = 0.0
-            
-            # 1. Fill Reg
-            if remaining_reg > 0:
-                take = min(duration, remaining_reg)
-                entry_reg += take
-                remaining_reg -= take
-                duration -= take
-                
-            # 2. Fill OT
-            if duration > 0 and remaining_ot > 0:
-                take = min(duration, remaining_ot)
-                entry_ot += take
-                remaining_ot -= take
-                duration -= take
-                
-            # 3. Fill DT
-            if duration > 0 and remaining_dt > 0:
-                take = min(duration, remaining_dt)
-                entry_dt += take
-                remaining_dt -= take
-                duration -= take
+            split = splits[entry.id]
+            entry_reg, entry_ot, entry_dt = float(split.rt), float(split.ot), float(split.dt)
 
-             # 4. Leftover (Floating point issues? or just force into DT?)
-             # If breakdown calc was correct, duration should be 0.
-             
             # Calculate cost for this entry
             c_reg = Decimal(entry_reg) * rate_obj.regular_cost
             c_ot = Decimal(entry_ot) * rate_obj.overtime_cost

@@ -1,3 +1,4 @@
+from core.utils.envision_time import local_day_range
 from django.db.models import Q
 from user_permissions.access import workspaces_with
 from user_permissions.drf import require
@@ -41,10 +42,24 @@ class TimeEntryViewSet(viewsets.ModelViewSet):
     serializer_class = TimeEntrySerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    # ?pagination=false returns every matching entry in one response. Time entries are the biggest table, so that
+    # is only allowed for a bounded date range (the timesheet asks for one week); without one, or for a longer
+    # range, the list is paged as usual instead of returning everything.
+    MAX_UNPAGED_DAYS = 62
+
     def paginate_queryset(self, queryset):
-        if self.request.query_params.get('pagination') == 'false':
+        if self.request.query_params.get('pagination') == 'false' and self._unpaged_range_ok():
             return None
         return super().paginate_queryset(queryset)
+
+    def _unpaged_range_ok(self):
+        params = self.request.query_params
+        try:
+            start = datetime.strptime(str(params.get("start_date") or "").split("T")[0], "%Y-%m-%d").date()
+            end = datetime.strptime(str(params.get("end_date") or "").split("T")[0], "%Y-%m-%d").date()
+        except ValueError:
+            return False
+        return 0 <= (end - start).days < self.MAX_UNPAGED_DAYS
 
     # -----------------------------------------------------
     # ✔ FILTER BY WORKSPACE FOR SECURITY
@@ -105,7 +120,7 @@ class TimeEntryViewSet(viewsets.ModelViewSet):
         except ValueError:
             raise ValidationError("start_date/end_date must be in YYYY-MM-DD format.")
 
-        return queryset.filter(start_time__date__range=(start_date, end_date))
+        return queryset.filter(**local_day_range("start_time", start_date, end_date))
 
     # -----------------------------------------------------
     # ✔ OVERRIDE CREATE — CALCULATE RATE, COST, DURATION
@@ -175,7 +190,7 @@ class TimeEntryViewSet(viewsets.ModelViewSet):
 
 
         for item in assets_data:
-            asset = OrganizationAsset.objects.get(id=item["asset_id"])
+            asset = OrganizationAsset.objects.get(id=item["asset_id"], workspace_id=time_entry.workspace_id)  # own organization only
 
             usage = AssetUsage.objects.create(
                 time_entry=time_entry,
@@ -282,7 +297,7 @@ class TimeEntryViewSet(viewsets.ModelViewSet):
             AssetUsage.objects.filter(time_entry=entry).delete()
 
             for item in assets_data:
-                asset = OrganizationAsset.objects.get(id=item["asset_id"])
+                asset = OrganizationAsset.objects.get(id=item["asset_id"], workspace_id=entry.workspace_id)  # own organization only
 
                 usage = AssetUsage.objects.create(
                     time_entry=entry,
@@ -627,7 +642,7 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
                     target_date = datetime.strptime(str(date_param), "%Y-%m-%d").date()
                 except ValueError:
                     raise ValidationError("date must be in YYYY-MM-DD format.")
-            queryset = queryset.filter(start_time__date=target_date)
+            queryset = queryset.filter(**local_day_range("start_time", target_date))
         elif start_date_param or end_date_param:
             if not start_date_param:
                 start_date_param = end_date_param
@@ -638,7 +653,7 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
                 end_date = datetime.strptime(str(end_date_param), "%Y-%m-%d").date()
             except ValueError:
                 raise ValidationError("start_date/end_date must be in YYYY-MM-DD format.")
-            queryset = queryset.filter(start_time__date__range=(start_date, end_date))
+            queryset = queryset.filter(**local_day_range("start_time", start_date, end_date))
 
         if project_id_param:
             queryset = queryset.filter(project_id=project_id_param)
@@ -646,7 +661,11 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
         return queryset
 
     def list(self, request):
-        queryset = self._filter_queryset(self.get_queryset(), request.query_params)
+        # Never the whole table: a filter is required (this list has no pages).
+        params = request.query_params
+        if not any(params.get(key) for key in ("ids", "date", "start_date", "end_date")):
+            return Response({"error": "Give ids, a date, or start_date / end_date."}, status=400)
+        queryset = self._filter_queryset(self.get_queryset(), params)
         serializer = BulkTimeEntryOutputSerializer(queryset, many=True)
         return Response(serializer.data)
 
@@ -855,7 +874,7 @@ class WeeklyHoursSummaryView(APIView):
                 start_time__lt=datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=tz),
             )
         else:
-            qs = qs.filter(start_time__date__gte=start_date, start_time__date__lte=end_date)
+            qs = qs.filter(**local_day_range("start_time", start_date, end_date))
 
         # Optional single-project filter
         project_id = data.get("project_id")

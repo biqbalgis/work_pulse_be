@@ -50,7 +50,7 @@ class TimeOffTypeViewSet(viewsets.ModelViewSet):
         workspace = get_user_primary_workspace(self.request.user)
         require(self.request.user, workspace.id if workspace else None, "time_off.manage_types",
                 "You don't have permission to manage time-off types.")
-        instance = serializer.save(workspace=workspace)
+        instance = serializer.save(workspace=workspace, created_by=self.request.user)
         log_activity(self.request.user, "CREATE", "TimeOffType", instance.id, request=self.request)
 
 

@@ -94,7 +94,7 @@ def _resolve_entry_values(data, existing_entry=None):
 
 def _create_asset_usages(time_entry, assets, duration_hours):
     for asset_item in assets:
-        asset = OrganizationAsset.objects.filter(id=asset_item["asset_id"]).first()
+        asset = OrganizationAsset.objects.filter(id=asset_item["asset_id"], workspace_id=time_entry.workspace_id).first()
         if not asset:
             raise ValueError(f"Asset {asset_item['asset_id']} not found.")
 

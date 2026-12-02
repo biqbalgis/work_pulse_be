@@ -239,6 +239,18 @@ class ReportDashboardSummaryView(_ReportDashboardBase):
         })
 
 
+ENTRY_ORDERING = {
+    "date": ("start_time",),
+    "time": ("start_time",),
+    "employee": ("user__first_name", "user__last_name"),
+    "project": ("project__name",),
+    "task": ("task__name",),
+    "description": ("description",),
+    "duration": ("duration",),
+    "amount": ("asset_cost",),
+}
+
+
 class ReportDashboardEntriesView(_ReportDashboardBase):
     def build(self, request):
         result = _filtered_entries(request)
@@ -252,9 +264,17 @@ class ReportDashboardEntriesView(_ReportDashboardBase):
         except (TypeError, ValueError):
             raise _BadRequest("page and page_size must be numbers")
 
+        # ?ordering=<column> / -<column> (the Detailed table's sortable columns); newest first by default.
+        ordering = str(request.data.get("ordering") or "").strip()
+        fields = ENTRY_ORDERING.get(ordering.lstrip("-"))
+        if fields:
+            sign = "-" if ordering.startswith("-") else ""
+            order_by = [f"{sign}{f}" for f in fields] + ["-start_time", "-created_at"]
+        else:
+            order_by = ["-start_time", "-created_at"]
         qs = _with_asset_cost(qs.filter(duration__gt=0)).select_related(
             "user", "project", "project__client", "task"
-        ).order_by("-start_time", "-created_at")
+        ).order_by(*order_by)
         count = qs.count()
         offset = (page - 1) * page_size
         results = []

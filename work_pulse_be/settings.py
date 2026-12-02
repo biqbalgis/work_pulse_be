@@ -9,7 +9,8 @@ SECRET_KEY = config('SECRET_KEY')
 
 DEBUG = config('DEBUG', default=False, cast=bool)
 # DEBUG = True
-ALLOWED_HOSTS = config("ALLOWED_HOSTS", default="*").split(",")
+# No "*" fallback: a missing ALLOWED_HOSTS must fail closed (Host-header spoofing), not accept every host.
+ALLOWED_HOSTS = [h.strip() for h in config("ALLOWED_HOSTS", default="localhost,127.0.0.1").split(",") if h.strip()]
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -134,9 +135,16 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PAGINATION_CLASS': 'core.utils.pagination.StandardPagination',
     'PAGE_SIZE': 20,
+    # users/throttles.py. Counted in the shared cache below, per client IP and per email.
     'DEFAULT_THROTTLE_RATES': {
+        'login_ip': config('THROTTLE_LOGIN_IP', default='30/min'),
+        'login_email': config('THROTTLE_LOGIN_EMAIL', default='15/hour'),
         'forgot_password': '5/hour',
+        'forgot_password_email': '3/hour',
     },
+    # nginx is the one proxy in front of the app: the client IP is the X-Forwarded-For entry nginx adds, not what
+    # the client sends in that header (which would let anyone reset their rate limit by faking it).
+    'NUM_PROXIES': 1,
     'DEFAULT_RENDERER_CLASSES': [
         'rest_framework.renderers.JSONRenderer',
     ],
@@ -201,6 +209,19 @@ else:
                             "http://localhost:5173", "http://localhost:5174", "http://localhost:8000"]
 
 CORS_ALLOW_CREDENTIALS = True
+
+# Cookies (Django admin session, CSRF) only over HTTPS outside local development. HSTS is sent by nginx.
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+
+# One cache every app server shares (a database table, created by `python manage.py createcachetable`, which
+# entrypoint.sh runs on start): the sign-in rate limits must count across servers and worker restarts.
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+        "LOCATION": "django_cache",
+    }
+}
 
 USE_X_FORWARDED_HOST = True
 CORS_ALLOW_HEADERS = [  # Set the headers allowed in the requests

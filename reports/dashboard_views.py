@@ -14,6 +14,7 @@ neither of which counts here). Each LEMReport's `time_entries` M2M is exactly
 the entries that ticket covers, so hours/cost are computed from that link
 rather than re-deriving it from project/date alone.
 """
+from core.utils.envision_time import local_day_range
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -96,7 +97,7 @@ class DashboardSummaryView(APIView):
             return Response(self._member_summary(user, start, end))
 
         week_qs = before_archive(TimeEntry.objects).filter(
-            workspace_id__in=workspace_ids, start_time__date__range=[start, end], is_deleted=False,
+            workspace_id__in=workspace_ids, **local_day_range("start_time", start, end), is_deleted=False,
         )
         week_totals = week_qs.aggregate(total_minutes=Sum("duration"), total_entries=Count("id"))
         total_minutes = week_totals["total_minutes"] or 0
@@ -170,7 +171,7 @@ class DashboardSummaryView(APIView):
         )
         rows = (
             before_archive(TimeEntry.objects).filter(
-                user=user, project_id__in=project_ids, start_time__date__range=[start, end], is_deleted=False,
+                user=user, project_id__in=project_ids, **local_day_range("start_time", start, end), is_deleted=False,
             ).values("project_id").annotate(minutes=Sum("duration"))
         )
         hours_by_project = {str(r["project_id"]): _minutes_to_hours(r["minutes"]) for r in rows}
@@ -196,7 +197,7 @@ class DashboardHoursByProjectView(APIView):
         start, end = _resolve_date_range(request)
 
         qs = before_archive(TimeEntry.objects).filter(
-            workspace_id__in=workspace_ids, start_time__date__range=[start, end], is_deleted=False,
+            workspace_id__in=workspace_ids, **local_day_range("start_time", start, end), is_deleted=False,
         ).exclude(project__isnull=True)
 
         project_id = request.GET.get("project")
@@ -289,7 +290,7 @@ class DashboardAssetCostsView(APIView):
 
         qs = before_archive(AssetUsage.objects, prefix="time_entry__").filter(
             time_entry__workspace_id__in=workspace_ids,
-            time_entry__start_time__date__range=[start, end],
+            **local_day_range("time_entry__start_time", start, end),
             is_deleted=False,
         ).exclude(time_entry__project__isnull=True).select_related("asset", "time_entry__project")
 
@@ -345,7 +346,7 @@ class DashboardMyHoursByProjectView(APIView):
 
         rows = (
             before_archive(TimeEntry.objects).filter(
-                user=request.user, start_time__date__range=[start, end], is_deleted=False,
+                user=request.user, **local_day_range("start_time", start, end), is_deleted=False,
             ).exclude(project__isnull=True)
             .values("project_id", "project__name")
             .annotate(minutes=Sum("duration"))
@@ -376,7 +377,7 @@ class DashboardMyHoursByTaskView(APIView):
 
         rows = (
             before_archive(TimeEntry.objects).filter(
-                user=request.user, project_id=project_id, start_time__date__range=[start, end], is_deleted=False,
+                user=request.user, project_id=project_id, **local_day_range("start_time", start, end), is_deleted=False,
             ).exclude(task__isnull=True)
             .values("task_id", "task__name")
             .annotate(minutes=Sum("duration"))

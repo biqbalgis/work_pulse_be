@@ -23,6 +23,9 @@ if [ "$RUN_MIGRATIONS" = "true" ]; then
     python manage.py migrate --noinput
 fi
 
+# The shared cache table (settings.CACHES: sign-in rate limits). Creates it only if it is missing.
+python manage.py createcachetable
+
 # Run collectstatic if requested (usually done in build, but good fallback)
 if [ "$RUN_COLLECTSTATIC" = "true" ]; then
     echo "Collecting static files..."

@@ -73,6 +73,12 @@ class TaskViewSet(viewsets.ModelViewSet):
         log_activity(user, "CREATE", "Task", instance.id,request=self.request)
 
     def perform_update(self, serializer):
+        # Moving a task to another project needs the same right in that project's organization (not only in the
+        # one the task is in now): a task can't be moved into another organization's project by id.
+        new_project = serializer.validated_data.get("project")
+        if new_project is not None and new_project.pk != serializer.instance.project_id:
+            require(self.request.user, new_project.workspace_id, ("projects.edit", "projects.add"),
+                    "You don't have permission to move tasks to this project.")
         instance = serializer.save()
         log_activity(self.request.user, "UPDATE", "Task", instance.id, request=self.request)
 

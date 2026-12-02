@@ -95,24 +95,22 @@ class LEMReport(SoftDeleteModel):
             # objects) so a voided/soft-deleted LEM's number is never reused —
             # reusing it would collide with the unique_together constraint.
             if self.project:
-                last_entry = LEMReport.all_objects.filter(
-                    project=self.project
-                ).order_by("-id").first()
+                # One past the highest LEM- number of this project (not the newest row, which may be an FT-/FTF-
+                # ticket and used to restart the series at LEM-001, a duplicate). The project row is locked while
+                # the number is picked and saved, so two saves at the same moment can't take the same number.
+                from projects.models import Project
 
-                if last_entry and last_entry.lem_number.startswith("LEM-"):
-                    try:
-                        # Extract number from LEM-001 format
-                        last_number = int(last_entry.lem_number.split('-')[1])
-                        new_number = last_number + 1
-                    except (ValueError, IndexError):
-                        new_number = 1
-                else:
-                    new_number = 1
-            else:
-                # If no project, use global counter
-                new_number = 1
-            
-            self.lem_number = f"LEM-{new_number:03d}"
+                with transaction.atomic():
+                    list(Project.all_objects.select_for_update().filter(pk=self.project_id).values_list("pk"))
+                    used = LEMReport.all_objects.filter(
+                        project_id=self.project_id, lem_number__regex=r"^LEM-\d+$"
+                    ).values_list("lem_number", flat=True)
+                    new_number = max((int(n[4:]) for n in used), default=0) + 1
+                    self.lem_number = f"LEM-{new_number:03d}"
+                    super().save(*args, **kwargs)
+                return
+            # No project: no series to continue.
+            self.lem_number = "LEM-001"
         super().save(*args, **kwargs)
 
     def set_status(self, status, user=None, note=""):

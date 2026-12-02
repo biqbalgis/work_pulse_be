@@ -1,3 +1,4 @@
+from core.utils.envision_time import local_day_range
 import re
 from collections import defaultdict
 from datetime import date, datetime
@@ -142,8 +143,7 @@ class Command(BaseCommand):
         starts = (
             TimeEntry.objects.filter(
                 project=project,
-                start_time__date__gte=m_start,
-                start_time__date__lte=m_end,
+                **local_day_range("start_time", m_start, m_end),
             ).values_list("start_time", flat=True)
         )
         days = {timezone.localtime(s).date() for s in starts}
@@ -151,7 +151,7 @@ class Command(BaseCommand):
 
     def _build_daily_lem(self, project, report_date, requester):
         entries = (
-            TimeEntry.objects.filter(project=project, start_time__date=report_date)
+            TimeEntry.objects.filter(project=project, **local_day_range("start_time", report_date))
             .select_related("user", "job_title")
             .prefetch_related("asset_usages__asset")
         )

@@ -19,6 +19,7 @@ Two views of a day:
     Time not on a ticket is priced from the day's other off-ticket time.
 """
 
+from core.utils.envision_time import local_day_range
 from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
@@ -144,7 +145,7 @@ def day_context(entries):
     dates = [day for _, day in days]
     return list(TimeEntry.objects.filter(
         user_id__in={user for user, _ in days}, is_deleted=False,
-        start_time__date__gte=min(dates) - timedelta(days=1), start_time__date__lte=max(dates) + timedelta(days=1),
+        **local_day_range("start_time", min(dates) - timedelta(days=1), max(dates) + timedelta(days=1)),
     ).only("id", "user_id", "workspace_id", "start_time", "duration"))
 
 
@@ -167,7 +168,7 @@ def split_entries(entries, context=None, per_ticket=False):
         from datetime import timedelta
         context = TimeEntry.objects.filter(
             user_id__in=users, is_deleted=False,
-            start_time__date__gte=min(dates) - timedelta(days=1), start_time__date__lte=max(dates) + timedelta(days=1),
+            **local_day_range("start_time", min(dates) - timedelta(days=1), max(dates) + timedelta(days=1)),
         ).only("id", "user_id", "workspace_id", "start_time", "duration")
     pool = {e.id: e for e in list(context) + entries if (e.user_id, entry_day(e)) in days}
     tickets = ticket_of(pool) if per_ticket else {}
@@ -231,7 +232,7 @@ def reprice_days(user_days):
     candidates = (
         TimeEntry.objects.filter(
             user_id__in={u for u, _ in user_days}, is_deleted=False,
-            start_time__date__gte=min(dates) - timedelta(days=1), start_time__date__lte=max(dates) + timedelta(days=1),
+            **local_day_range("start_time", min(dates) - timedelta(days=1), max(dates) + timedelta(days=1)),
         )
         .prefetch_related("asset_usages__asset", "lem_reports")
     )

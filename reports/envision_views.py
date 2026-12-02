@@ -45,6 +45,7 @@ from workspaces.permissions import IsWorkspaceUser
 from user_permissions.access import workspaces_with
 from .models import Invoice, LEMDocument, LEMReport, LEMRevision, LEMStatusEvent, format_display_number, split_year_prefix
 from .documents import document_json, save_upload, store_ticket_pdf, validate_upload
+from .numbering import NumberTaken, save_with_next_number
 from user_permissions.access import has_perm
 from notifications.models import Notification
 from notifications.notify import notify_ticket
@@ -305,27 +306,16 @@ class EnvisionLEMReportView(APIView):
         )
         is_new = lem_report is None
         if is_new:
-            # all_objects — a voided LEM's number must never be reused (unique_together).
-            last_ft = (
-                LEMReport.all_objects
-                .filter(project__workspace=workspace, lem_number__startswith=FT_DB_PREFIX)
-                .order_by("-id")
-                .first()
-            )
-            try:
-                last_num = int(last_ft.lem_number.replace(FT_DB_PREFIX, "")) if last_ft else 0
-            except ValueError:
-                last_num = 0
-
+            # The next FT- number, picked and saved with the workspace locked (reports.numbering): never reused,
+            # never given to two tickets saved at the same moment.
             lem_report = LEMReport(
                 requester=request.user,
                 project=project,
                 task=task,
                 lem_date=report_date,
-                lem_number=f"{FT_DB_PREFIX}{last_num + 1:06d}",
                 report_data={},
             )
-            lem_report.save()
+            save_with_next_number(lem_report, workspace, FT_DB_PREFIX)
 
         ft_display_number = lem_report.display_number
 
@@ -526,30 +516,21 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         # prefixes can never match each other's lem_number__startswith).
         # The next number is one past the HIGHEST used (numbers are zero-padded, so text order is number order) —
         # not the last created — so a number someone typed in is never handed out again.
-        if typed_lem_number:
-            lem_number = typed_lem_number
-        else:
-            last_ftf = (
-                LEMReport.all_objects
-                .filter(project__workspace=workspace, lem_number__regex=rf"^{self.FTF_DB_PREFIX}\d{{6}}$")
-                .order_by("-lem_number")
-                .first()
-            )
-            try:
-                last_num = int(last_ftf.lem_number.replace(self.FTF_DB_PREFIX, "")) if last_ftf else 0
-            except ValueError:
-                last_num = 0
-            lem_number = f"{self.FTF_DB_PREFIX}{last_num + 1:06d}"
-
+        # Picked and saved with the workspace locked (reports.numbering), so two tickets saved at the same moment
+        # never get the same number, and a typed number taken in the meantime is caught here.
         lem_report = LEMReport(
             requester=request.user,
             project=project,
             task=task,
             lem_date=entry_date,
-            lem_number=lem_number,
             report_data={},
         )
-        lem_report.save()
+        try:
+            save_with_next_number(lem_report, workspace, self.FTF_DB_PREFIX, typed_number=typed_lem_number)
+        except NumberTaken:
+            TimeEntry.objects.filter(id__in=created_entry_ids).delete()  # the entries were made for this ticket
+            problem = "That LEM number was just used by another ticket. Enter a different number."
+            return Response({"error": problem, "lem_number": [problem]}, status=400)
 
         # The ticket is exactly this submission: link its entries and price them as this ticket (its own rows
         # only, see core.utils.pay_rules) before anything is built from them, so time already on another ticket or
@@ -1797,27 +1778,15 @@ class _EnvisionCostingLEMDataMixin:
         )
         is_new = lem_report is None
         if is_new:
-            # all_objects — a voided LEM's number must never be reused (unique_together).
-            last_ct = (
-                LEMReport.all_objects
-                .filter(project__workspace=workspace, lem_number__startswith=self.CT_PREFIX)
-                .order_by("-id")
-                .first()
-            )
-            try:
-                last_num = int(last_ct.lem_number.replace(self.CT_PREFIX, "")) if last_ct else 0
-            except ValueError:
-                last_num = 0
-
+            # The next CT- number, picked and saved with the workspace locked (reports.numbering).
             lem_report = LEMReport(
                 requester=request.user,
                 project=project,
                 task=task,
                 lem_date=date_from,
-                lem_number=f"{self.CT_PREFIX}{last_num + 1:06d}",
                 report_data={},
             )
-            lem_report.save()
+            save_with_next_number(lem_report, workspace, self.CT_PREFIX)
 
         ct_display = lem_report.lem_number.replace(self.CT_PREFIX, "")
 

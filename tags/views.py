@@ -27,5 +27,5 @@ class TagViewSet(viewsets.ModelViewSet):
         workspace = get_user_primary_workspace(self.request.user)
         require(self.request.user, workspace.id if workspace else None, "projects.edit",
                 "You don't have permission to add tags.")
-        instance = serializer.save(workspace=workspace)
+        instance = serializer.save(workspace=workspace, created_by=self.request.user)
         log_activity(self.request.user, "CREATE", "Tag", instance.id,request=self.request)

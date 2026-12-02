@@ -40,6 +40,29 @@ def envision_day_bounds_utc(date_val):
     return start_utc, end_utc
 
 
+def local_day_start(day):
+    """00:00 Mountain Time on `day` (a date, or a datetime whose date is used), as an aware UTC datetime."""
+    if isinstance(day, dt.datetime):
+        day = (utc_to_envision_local(day) if dj_timezone.is_aware(day) else day).date()
+    return dj_timezone.make_aware(dt.datetime.combine(day, dt.time.min), ENVISION_TZ).astimezone(dt.timezone.utc)
+
+
+def local_day_range(field, first_day, last_day=None):
+    """Filter kwargs for "`field` falls on a Mountain-Time day from `first_day` to `last_day` (inclusive; one day when
+    `last_day` is not given)": {field__gte: 00:00 on first_day, field__lt: 00:00 the day after last_day}.
+
+    Same rows as `field__date__range=[first_day, last_day]` (TIME_ZONE is America/Edmonton), but a plain range on
+    the stored timestamp, so the (workspace, start_time) / (user, start_time) indexes are used. A `__date` lookup
+    converts every row's timestamp to a local date first, which no index can serve: a full scan of the table.
+
+        TimeEntry.objects.filter(user=u, **local_day_range("start_time", monday, sunday))
+    """
+    last_day = first_day if last_day is None else last_day
+    if isinstance(last_day, dt.datetime):
+        last_day = (utc_to_envision_local(last_day) if dj_timezone.is_aware(last_day) else last_day).date()
+    return {f"{field}__gte": local_day_start(first_day), f"{field}__lt": local_day_start(last_day + dt.timedelta(days=1))}
+
+
 def utc_to_envision_local(utc_dt):
     """Convert a UTC-aware (or naive-assumed-UTC) datetime to Mountain Time
     for display back to the frontend."""

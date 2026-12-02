@@ -66,6 +66,16 @@ class _CatalogViewSet(_NoPaginationOnRequest, viewsets.ModelViewSet):
     manage_code = ""
     noun = ""
     search_fields = ()
+    # ?ordering=<key> / -<key>: the table's sortable columns, mapped to fields (po_count is annotated below).
+    ordering_map = {}
+    default_ordering = ()
+
+    def ordered(self, queryset):
+        key = (self.request.query_params.get("ordering") or "").strip()
+        field = self.ordering_map.get(key.lstrip("-"))
+        if not field:
+            return queryset.order_by(*self.default_ordering)
+        return queryset.order_by(f"{'-' if key.startswith('-') else ''}{field}", *self.default_ordering)
 
     @property
     def action_permissions(self):
@@ -112,7 +122,7 @@ class _CatalogViewSet(_NoPaginationOnRequest, viewsets.ModelViewSet):
             for field in self.search_fields:
                 match |= Q(**{f"{field}__icontains": search})
             queryset = queryset.filter(match)
-        return queryset.annotate(po_count=self.po_count())
+        return self.ordered(queryset.annotate(po_count=self.po_count()))
 
     def po_count(self):
         raise NotImplementedError
@@ -149,13 +159,16 @@ class EquipmentViewSet(_CatalogViewSet):
     manage_code = "purchase_orders.manage_equipment"
     noun = "PO equipment"
     search_fields = ("equipment_id", "name", "category", "make", "model", "serial_number")
+    ordering_map = {"equipment_id": "equipment_id", "name": "name", "category": "category", "make": "make",
+                    "serial_number": "serial_number", "po_count": "po_count"}
+    default_ordering = ("equipment_id",)
 
     def get_queryset(self):
         queryset = super().get_queryset()
         category = self.request.query_params.get("category")
         if category:
             queryset = queryset.filter(category__iexact=category)
-        return queryset.order_by("equipment_id")
+        return queryset
 
     def po_count(self):
         return Count("po_lines__purchase_order", distinct=True, filter=Q(po_lines__purchase_order__is_deleted=False))
@@ -172,9 +185,9 @@ class VendorViewSet(_CatalogViewSet):
     manage_code = "purchase_orders.manage_vendors"
     noun = "vendors"
     search_fields = ("name", "contact_name", "email", "phone", "gst_number")
-
-    def get_queryset(self):
-        return super().get_queryset().order_by("name")
+    ordering_map = {"name": "name", "contact_name": "contact_name", "email": "email", "phone": "phone",
+                    "gst_number": "gst_number", "po_count": "po_count"}
+    default_ordering = ("name",)
 
     def po_count(self):
         return Count("purchase_orders", distinct=True, filter=Q(purchase_orders__is_deleted=False))
@@ -186,7 +199,11 @@ class VendorViewSet(_CatalogViewSet):
 class PurchaseOrderViewSet(_NoPaginationOnRequest, viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
     lookup_value_regex = UUID_PATTERN
-    ORDERING = {"created_at", "updated_at", "total", "po_number", "status", "needed_by", "approved_at"}
+    # ?ordering=<key> / -<key>. Keys are the list's sortable columns; some map to a related field.
+    ORDERING = {"created_at": "created_at", "updated_at": "updated_at", "total": "total", "po_number": "po_number",
+                "status": "status", "needed_by": "needed_by", "approved_at": "approved_at",
+                "vendor": "vendor__name", "for": "project__name", "title": "title",
+                "requested_by": "requested_by__first_name"}
 
     def get_serializer_class(self):
         return PurchaseOrderListSerializer if self.action == "list" else PurchaseOrderSerializer
@@ -239,8 +256,9 @@ class PurchaseOrderViewSet(_NoPaginationOnRequest, viewsets.ModelViewSet):
                 | Q(primary_equipment__name__icontains=search) | Q(lines__description__icontains=search)
             ).distinct()
         ordering = params.get("ordering") or "-created_at"
-        if ordering.lstrip("-") in self.ORDERING:
-            queryset = queryset.order_by(ordering, "-created_at")
+        field = self.ORDERING.get(ordering.lstrip("-"))
+        if field:
+            queryset = queryset.order_by(f"{'-' if ordering.startswith('-') else ''}{field}", "-created_at")
         return queryset
 
     def get_serializer_context(self):

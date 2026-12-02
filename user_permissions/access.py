@@ -121,6 +121,12 @@ def set_access(member, group=None, granted=None, revoked=None, changed_by=None):
     """Put `member` in `group` and/or set their personal extras. Keeps the old role in step with the group (still
     used by checks not moved to permissions yet) and never leaves a workspace without an administrator."""
     access = ensure_access(member)
+    # Nobody changes their own access (group or personal extras): "Manage permissions" alone must not let someone
+    # grant themselves every permission. Superusers excepted.
+    own = changed_by is not None and changed_by.pk == member.user_id and not changed_by.is_superuser
+    if own and ((granted is not None and sorted(set(granted) & ALL_CODES) != sorted(access.granted or []))
+                or (revoked is not None and sorted(set(revoked) & ALL_CODES) != sorted(access.revoked or []))):
+        raise AccessError("You can't change your own permissions. Ask another administrator.")
     if group is not None:
         if group.workspace_id != member.workspace_id:
             raise AccessError("That group belongs to another workspace.")

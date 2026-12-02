@@ -9,6 +9,7 @@ time is priced automatically; run this once after deploying the pay rules so old
 Entries on an invoiced field ticket keep what was invoiced. Issued field ticket PDFs aren't regenerated.
 """
 
+from core.utils.envision_time import local_day_start
 from datetime import date
 
 from django.core.management.base import BaseCommand, CommandError
@@ -30,7 +31,7 @@ class Command(BaseCommand):
                 since = date.fromisoformat(opts["since"])
             except ValueError as exc:
                 raise CommandError("--since must be YYYY-MM-DD") from exc
-            entries = entries.filter(start_time__date__gte=since)
+            entries = entries.filter(start_time__gte=local_day_start(since))
         days = sorted({(e.user_id, entry_day(e)) for e in entries.iterator()}, key=lambda d: (str(d[0]), d[1]))
         batch = 200
         for start in range(0, len(days), batch):

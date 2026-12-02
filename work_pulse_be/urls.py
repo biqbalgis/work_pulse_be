@@ -2,13 +2,13 @@ from django.conf import settings
 from django.conf.urls.static import static
 from django.contrib import admin
 from django.urls import path, include
-from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+from rest_framework_simplejwt.views import TokenRefreshView
 
 urlpatterns = [
     path('admin/', admin.site.urls),
 
-    # JWT Authentication
-    path('api/token/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
+    # JWT Authentication. Sign-in is /api/login/ (users.views.EmailLoginView, rate limited); the plain
+    # TokenObtainPairView route was a second, unthrottled way to guess passwords and is gone.
     path('api/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
 
     # Core App

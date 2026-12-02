@@ -1,3 +1,9 @@
+# Rate limits (this file is included inside nginx's http block, where limit_req_zone belongs). The app has its own
+# per-IP and per-email limits on sign-in (users/throttles.py); these stop floods before they reach gunicorn.
+limit_req_zone $binary_remote_addr zone=login:10m rate=10r/m;
+limit_req_zone $binary_remote_addr zone=admin:10m rate=30r/m;
+limit_req_status 429;
+
 upstream work_pulse_be {
     server django:8000;
 }
@@ -5,6 +11,7 @@ upstream work_pulse_be {
 server {
     listen 80;
     server_name ${domain};
+    server_tokens off;
 
     location /.well-known/acme-challenge/ {
         root /var/www/certbot;
@@ -19,27 +26,64 @@ server {
     listen 443 ssl;
     http2 on;
     server_name ${domain};
+    server_tokens off;
 
     ssl_certificate /etc/letsencrypt/live/${domain}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/${domain}/privkey.pem;
     include /etc/letsencrypt/options-ssl-nginx.conf;
     ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
 
+    # Uploads: the app accepts documents up to DOCUMENT_MAX_UPLOAD_MB (20 MB); nginx's default (1 MB) refused them.
+    client_max_body_size 25m;
+
+    # Security headers on every response ("always": error responses too).
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    # The proxy settings every location below shares. X-Forwarded-For is nginx's own list (the client's address
+    # appended last); Django reads that last entry (REST_FRAMEWORK NUM_PROXIES = 1).
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_redirect off;
+
+    location = /api/login/ {
+        limit_req zone=login burst=5 nodelay;
+        proxy_pass http://work_pulse_be;
+    }
+
+    location = /api/auth/forgot-password/ {
+        limit_req zone=login burst=5 nodelay;
+        proxy_pass http://work_pulse_be;
+    }
+
+    location /admin/ {
+        limit_req zone=admin burst=10 nodelay;
+        # To allow the Django admin only from the office, uncomment and list the addresses:
+        # allow 203.0.113.10;
+        # deny all;
+        proxy_pass http://work_pulse_be;
+    }
+
     location / {
         proxy_pass http://work_pulse_be;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-Host $host;
-        proxy_redirect off;
     }
 
     location /static/ {
         alias /app/staticfiles/;
     }
 
+    # Only workspace logos are public files. Everything else under media (documents kept on disk when no bucket is
+    # set) is private and is downloaded through the app, which checks who may see it.
+    location /media/workspace_logos/ {
+        alias /app/media/workspace_logos/;
+    }
+
     location /media/ {
-        alias /app/media/;
+        return 404;
     }
 }

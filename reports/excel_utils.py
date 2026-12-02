@@ -1,3 +1,4 @@
+from core.utils.envision_time import local_day_range
 import openpyxl
 from openpyxl.styles import Font, Alignment
 from django.db.models import Sum
@@ -25,8 +26,7 @@ def generate_time_entry_report(start_date, end_date, project_id=None):
 
     # Query Time Entries
     queryset = TimeEntry.objects.filter(
-        start_time__date__gte=start_date,
-        start_time__date__lte=end_date
+        **local_day_range("start_time", start_date, end_date)
     )
 
     if project_id:
