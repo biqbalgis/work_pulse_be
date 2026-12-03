@@ -220,7 +220,8 @@ class TimeEntryApprovalViewSet(viewsets.ModelViewSet):
 
         # 2) Create an approval for ONLY pending entries
         approval = TimeEntryApproval.objects.create(
-            workspace=user.workspace,
+            # The entries' workspace (users have no single workspace; `user.workspace` raised AttributeError).
+            workspace_id=pending_entries.values_list("workspace_id", flat=True).first(),
             user=user,
             start_date=start_date_obj,
             end_date=end_date_obj,

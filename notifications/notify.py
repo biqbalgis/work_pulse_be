@@ -6,8 +6,7 @@ from datetime import timedelta
 
 from django.utils import timezone
 
-from user_permissions.access import has_perm
-from workspaces.models import WorkspaceMember
+from user_permissions.access import users_with
 from .models import Notification
 
 
@@ -86,10 +85,7 @@ def _ticket_approvers(lem):
     """Everyone who accepts / rejects field tickets in the ticket's workspace (the field_tickets.approve permission)."""
     if not lem.project_id:
         return []
-    workspace_id = lem.project.workspace_id
-    members = (WorkspaceMember.objects.filter(workspace_id=workspace_id, is_active=True, user__is_active=True)
-               .select_related("user"))
-    return [m.user for m in members if has_perm(m.user, workspace_id, "field_tickets.approve")]
+    return users_with(lem.project.workspace_id, "field_tickets.approve")
 
 
 def notify_ticket(lem, actor, kind, note=""):

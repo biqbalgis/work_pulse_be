@@ -21,6 +21,19 @@ class NumberTaken(Exception):
     """A typed number is already used by another ticket in the workspace."""
 
 
+# Field tickets of both series show the same number on screen ("26-000123" for FT-000123 and FTF-000123), so a
+# number typed in must be free in both.
+FIELD_TICKET_PREFIXES = ("FT-", "FTF-")
+
+
+def ticket_with_number(workspace, sequence):
+    """The field ticket (any series, voided ones included: numbers are never reused) already using this 6-digit
+    number in the workspace, else None."""
+    return (LEMReport.all_objects.select_related("project")
+            .filter(project__workspace=workspace, lem_number__in=[f"{p}{sequence}" for p in FIELD_TICKET_PREFIXES])
+            .first())
+
+
 def _lock_workspace(workspace):
     # Evaluated (list) so the row lock is taken now and held until the surrounding transaction ends.
     list(Workspace.all_objects.select_for_update().filter(pk=workspace.pk).values_list("pk", flat=True))
@@ -44,7 +57,7 @@ def save_with_next_number(lem_report, workspace, prefix, typed_number=None):
     with transaction.atomic():
         _lock_workspace(workspace)
         if typed_number:
-            if LEMReport.all_objects.filter(project__workspace=workspace, lem_number=typed_number).exists():
+            if ticket_with_number(workspace, typed_number[len(prefix):]) is not None:
                 raise NumberTaken(typed_number)
             lem_report.lem_number = typed_number
         else:

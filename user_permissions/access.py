@@ -33,6 +33,12 @@ def _effective(access):
     return frozenset(codes & ALL_CODES)
 
 
+def effective_codes(user, access):
+    """`user`'s permission codes from an access record already loaded (with its group): for lists of members,
+    without permissions_for's two queries per person. The caller checks the membership is active."""
+    return ALL_CODES if user.is_superuser else _effective(access)
+
+
 def permissions_for(user, workspace_id):
     """frozenset of permission codes `user` has in that workspace (empty if they aren't an active member)."""
     if user is None or not user.is_authenticated:
@@ -49,6 +55,16 @@ def permissions_for(user, workspace_id):
         return _effective(access)
 
     return request_cache.remember(("permissions", user.pk, str(workspace_id)), load)
+
+
+def users_with(workspace_id, code):
+    """Every active user who is an active member of the workspace and has `code` there (superusers included), in
+    two queries: for working out who to notify, instead of has_perm() per member (two queries per person)."""
+    members = list(WorkspaceMember.objects.filter(workspace_id=workspace_id, is_active=True, user__is_active=True)
+                   .select_related("user"))
+    accesses = {a.user_id: a for a in UserPermission.objects.filter(
+        workspace_id=workspace_id, user_id__in=[m.user_id for m in members]).select_related("group")}
+    return [m.user for m in members if code in effective_codes(m.user, accesses.get(m.user_id))]
 
 
 def has_perm(user, workspace_id, code):

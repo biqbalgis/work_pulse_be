@@ -14,6 +14,7 @@ Envision GEO — LEM Report API Views
 
 import io
 import re
+import uuid
 from collections import OrderedDict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -45,7 +46,7 @@ from workspaces.permissions import IsWorkspaceUser
 from user_permissions.access import workspaces_with
 from .models import Invoice, LEMDocument, LEMReport, LEMRevision, LEMStatusEvent, format_display_number, split_year_prefix
 from .documents import document_json, save_upload, store_ticket_pdf, validate_upload
-from .numbering import NumberTaken, save_with_next_number
+from .numbering import NumberTaken, save_with_next_number, ticket_with_number
 from user_permissions.access import has_perm
 from notifications.models import Notification
 from notifications.notify import notify_ticket
@@ -384,11 +385,58 @@ def _typed_lem_number(raw, workspace, ticket_date, prefix):
     if year != f"{ticket_date:%y}":
         return None, (f"The LEM number starts with {year}, but the ticket is dated {ticket_date:%Y}. "
                       f"Use {ticket_date:%y}-{sequence}.")
-    lem_number = f"{prefix}{sequence}"
-    taken = LEMReport.all_objects.filter(project__workspace=workspace, lem_number=lem_number).first()
+    taken = ticket_with_number(workspace, sequence)
     if taken:
-        return None, f"LEM number {taken.ticket_number_for(0)} is already used. Enter a different number."
-    return lem_number, None
+        return None, taken_message(f"{year}-{sequence}", taken)
+    return f"{prefix}{sequence}", None
+
+
+def taken_message(typed, ticket):
+    """What the user is told when the number they typed is already on a ticket."""
+    where = " · ".join(filter(None, [ticket.project.name if ticket.project_id else "",
+                                     f"{ticket.lem_date:%b %d, %Y}" if ticket.lem_date else ""]))
+    voided = " (a voided ticket)" if ticket.is_deleted else ""
+    return (f"LEM number {typed} is already in our system{voided}{f': {where}' if where else ''}. "
+            "Enter a different number.")
+
+
+class EnvisionLEMNumberCheckView(APIView):
+    """
+    GET /api/reports/envision/lem/number-check/?lem_number=26-100235&date=2026-11-02&project=<id>
+
+    Checks a LEM number typed on the field ticket form before it is saved: the format, that the year matches the
+    ticket date, and that no field ticket in the project's workspace already uses it (voided ones included).
+    Returns {"available": true} or {"available": false, "error": "..."}. Saving checks again (with the workspace
+    locked), so two people typing the same number at once still can't both save it.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        raw = (request.query_params.get("lem_number") or "").strip()
+        if not raw:
+            return Response({"available": False, "error": "Enter the LEM number."})
+        try:
+            ticket_date = datetime.strptime(request.query_params.get("date") or "", "%Y-%m-%d").date()
+        except ValueError:
+            return Response({"error": "date must be YYYY-MM-DD."}, status=400)
+        project_id = request.query_params.get("project")
+        project = (Project.objects.select_related("workspace").filter(id=project_id).first()
+                   if _looks_like_uuid(project_id) else None)
+        if project is None:
+            return Response({"error": "Choose a project."}, status=400)
+        if not has_perm(request.user, project.workspace_id, "field_tickets.add"):
+            return Response({"error": "You don't have permission to add field tickets."}, status=403)
+        _number, problem = _typed_lem_number(raw, project.workspace, ticket_date, "FTF-")
+        return Response({"available": not problem, **({"error": problem} if problem else {})})
+
+
+def _looks_like_uuid(value):
+    try:
+        uuid.UUID(str(value))
+        return True
+    except (TypeError, ValueError):
+        return False
 
 
 class EnvisionFieldTicketLEMFromPayloadView(APIView):

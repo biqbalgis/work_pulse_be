@@ -17,8 +17,7 @@ from django.utils import timezone
 from core.utils.envision_time import ENVISION_TZ
 from notifications.models import Notification
 from notifications.notify import notify
-from user_permissions.access import has_perm
-from workspaces.models import WorkspaceMember
+from user_permissions.access import users_with
 
 from . import documents, services
 from .models import POEvent, PONumberSequence, PurchaseOrder
@@ -70,10 +69,7 @@ def _name(user):
 
 def approvers_of(po):
     """Who decides on the PO: everyone who may approve POs in its workspace, except the requester."""
-    members = (WorkspaceMember.objects.filter(workspace_id=po.workspace_id, is_active=True, user__is_active=True)
-               .select_related("user"))
-    return [m.user for m in members
-            if m.user_id != po.requested_by_id and has_perm(m.user, po.workspace_id, "purchase_orders.approve")]
+    return [user for user in users_with(po.workspace_id, "purchase_orders.approve") if user.pk != po.requested_by_id]
 
 
 def _about(po):

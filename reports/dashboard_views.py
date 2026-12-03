@@ -236,7 +236,9 @@ class DashboardFieldTicketsView(APIView):
             lem_number__startswith=FIELD_TICKET_LEM_PREFIX,
             lem_date__range=[start, end],
             is_deleted=False,
-        ).exclude(project__isnull=True).select_related("project").prefetch_related("time_entries__asset_usages")
+        ).exclude(project__isnull=True).select_related("project").prefetch_related(
+            # each entry's project too: is_billable_to_client reads it (was one query per entry)
+            "time_entries__asset_usages", "time_entries__project")
 
         project_id = request.GET.get("project")
         if project_id:

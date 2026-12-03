@@ -21,6 +21,7 @@ from rest_framework.views import APIView
 from approvals.models import TimeEntryApproval, TimeEntryApprovalItem
 from approvals.review import resubmit_entry
 from approvals.utils import get_week_bounds
+from core.utils import request_cache
 from core.utils.envision_time import envision_local_to_utc
 from core.utils.logger import log_activity
 from organization_asset.models import AssetUsage, OrganizationAsset
@@ -149,11 +150,14 @@ def create_field_ticket_entry(request, data):
     values = _resolve_entry_values(data)
     entry_date = data["date"]
 
-    # 5. Save TimeEntry
+    # 5. Save TimeEntry. The project is read once per request and handed over as an object, so saving the entry
+    # doesn't load it again for every row of a ticket (TimeEntry.save checks the project's billable flag).
+    project = request_cache.remember(("field-ticket-project", str(data["project"])),
+                                     lambda: Project.objects.get(id=data["project"]))
     time_entry = TimeEntry.objects.create(
         user=values["user"],
         workspace=values["workspace"],
-        project_id=data["project"],
+        project=project,
         job_title_id=values["job_title_id"],
         task_id=data.get("task"),
         description=data.get("description", ""),

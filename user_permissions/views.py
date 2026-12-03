@@ -25,8 +25,8 @@ from rest_framework.views import APIView
 from workspaces.models import Workspace, WorkspaceMember
 
 from .access import (
-    AccessError, ensure_access, ensure_starter_groups, forget_cached, has_perm, legacy_modules, permissions_for,
-    set_access,
+    AccessError, effective_codes, ensure_access, ensure_starter_groups, forget_cached, has_perm, legacy_modules,
+    permissions_for, set_access,
 )
 from .catalog import ALL_CODES, catalog_json
 from .models import PermissionGroup, UserPermission
@@ -85,8 +85,9 @@ def _member_counts(workspace):
     return counts
 
 
-def _access_json(member, access):
-    codes = permissions_for(member.user, member.workspace_id) if member.is_active else frozenset()
+def _access_json(member, access, codes=None):
+    if codes is None:
+        codes = permissions_for(member.user, member.workspace_id) if member.is_active else frozenset()
     user = member.user
     return {
         "user_id": str(user.id),
@@ -152,10 +153,24 @@ class MemberAccessListView(APIView):
             return _forbidden()
         members = list(WorkspaceMember.objects.filter(workspace=workspace).select_related("user")
                        .order_by("user__first_name", "user__last_name", "user__email"))
-        for member in members:
-            ensure_access(member)
-        accesses = {a.user_id: a for a in UserPermission.objects.filter(workspace=workspace).select_related("group")}
-        return Response({"results": [_access_json(m, accesses[m.user_id]) for m in members]})
+
+        def load_accesses():
+            return {a.user_id: a for a in UserPermission.objects.filter(workspace=workspace).select_related("group")}
+
+        # Everyone's access in one query; only members still without one (or without a group) get it made.
+        accesses = load_accesses()
+        missing = [m for m in members if m.user_id not in accesses or accesses[m.user_id].group_id is None]
+        if missing:
+            for member in missing:
+                ensure_access(member)
+            accesses = load_accesses()
+        # Each member's permissions worked out from the rows already loaded (was 3 queries per member).
+        rows = []
+        for m in members:
+            access = accesses[m.user_id]
+            codes = effective_codes(m.user, access) if m.is_active else frozenset()
+            rows.append(_access_json(m, access, codes))
+        return Response({"results": rows})
 
 
 class UserPermissionDetailView(APIView):
