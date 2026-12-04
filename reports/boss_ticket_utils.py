@@ -176,11 +176,13 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
             if entry is not None and not asset.is_equipment:
                 _add_rate_usage(rates, usage, entry, splits[entry.id])
                 continue
-            row = equipment.setdefault(asset.id, {
+            rate = Decimal(usage.rt_rate if getattr(usage, "rt_rate", None) is not None
+                           else (asset.hourly_rate if asset.charge_type == "hourly" else asset.quantity_rate) or 0)
+            # One row per item and rate: two tool trucks at the same rate add up; at different rates they print apart.
+            row = equipment.setdefault((asset.id, rate), {
                 "name": asset.name,
                 "hourly": asset.charge_type == "hourly",
-                "rate": Decimal(usage.rt_rate if getattr(usage, "rt_rate", None) is not None
-                                else (asset.hourly_rate if asset.charge_type == "hourly" else asset.quantity_rate) or 0),
+                "rate": rate,
                 "quantity": Decimal("0"),
                 "rt": Decimal("0"),
                 "ot": Decimal("0"),
