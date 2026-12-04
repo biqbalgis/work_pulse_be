@@ -34,7 +34,7 @@ def reprice_entry_day(sender, instance, raw=False, **kwargs):
 @receiver(post_save, sender=AssetUsage)
 @receiver(post_delete, sender=AssetUsage)
 def reprice_usage_day(sender, instance, raw=False, **kwargs):
-    if raw:
+    if raw or not instance.time_entry_id:  # a ticket's own equipment is not anyone's time: nothing to reprice
         return
     entry = TimeEntry.all_objects.filter(pk=instance.time_entry_id).only("user_id", "start_time").first()
     if entry and entry.start_time:

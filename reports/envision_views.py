@@ -47,6 +47,10 @@ from user_permissions.access import workspaces_with
 from .models import Invoice, LEMDocument, LEMReport, LEMRevision, LEMStatusEvent, format_display_number, split_year_prefix
 from .documents import document_json, save_upload, store_ticket_pdf, validate_upload
 from .numbering import NumberTaken, save_with_next_number, ticket_with_number
+from .ticket_equipment import (
+    TicketEquipmentSerializer, check_ticket_equipment, replace_ticket_equipment, ticket_equipment_json,
+    ticket_equipment_of,
+)
 from user_permissions.access import has_perm
 from notifications.models import Notification
 from notifications.notify import notify_ticket
@@ -483,9 +487,19 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         if invalid:
             return invalid
 
-        serializer = FieldTicketEntrySerializer(data=request.data, many=True)
+        # The body: the crew rows (a bare array, as before), or {"entries": [...], "equipment": [...]} with the
+        # ticket's own Equipment list (reports.ticket_equipment).
+        body = request.data
+        equipment_data = []
+        if isinstance(body, dict):
+            equipment_data = body.get("equipment") or []
+            body = body.get("entries") or []
+        serializer = FieldTicketEntrySerializer(data=body, many=True)
         serializer.is_valid(raise_exception=True)
         validated = list(serializer.validated_data)
+        equipment_serializer = TicketEquipmentSerializer(data=equipment_data, many=True)
+        if not equipment_serializer.is_valid():
+            return Response({"error": "Check the Equipment list.", "equipment": equipment_serializer.errors}, status=400)
 
         if not validated:
             return Response({"error": "At least one entry is required."}, status=400)
@@ -519,6 +533,12 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
             task = Task.objects.get(id=task_id, project=project)
         except Task.DoesNotExist:
             return Response({"error": "Task not found for this project"}, status=404)
+
+        # The Equipment list is checked before anything is saved.
+        try:
+            checked_equipment = check_ticket_equipment(equipment_serializer.validated_data, project.workspace_id)
+        except ValueError as exc:
+            return Response({"error": str(exc), "equipment": [str(exc)]}, status=400)
 
         # ?lem_number=26-100235: the user's own LEM number (stored as FTF-100235); the next number when none is given.
         typed_lem_number = None
@@ -584,6 +604,7 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         # only, see core.utils.pay_rules) before anything is built from them, so time already on another ticket or
         # the timesheet that day never shows up in, or changes, this one.
         lem_report.time_entries.set(created_entry_ids)
+        replace_ticket_equipment(lem_report, checked_equipment)
         reprice_days({(e.user_id, entry_day(e)) for e in entries})
         entries = entries.all()  # fresh: the amounts just repriced
 
@@ -613,7 +634,8 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
             "sign_date":        "",
         }
         pdf_data["boss_template"] = template
-        pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=request.user)
+        pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=request.user,
+                                                  ticket_equipment=ticket_equipment_of(lem_report))
 
         lem_report.report_data = pdf_data
         lem_report.template = template
@@ -1353,6 +1375,8 @@ class EnvisionFieldTicketEntriesView(APIView):
             "lem_number": lem.lem_number,
             "display_number": lem.ticket_number,
             "revision": lem.revision,
+            # The ticket's own Equipment list (not on anyone's time).
+            "equipment": ticket_equipment_json(lem),
             "project": str(lem.project_id),
             "project_name": lem.project.name,
             "task": str(lem.task_id) if lem.task_id else None,
@@ -1416,15 +1440,26 @@ class EnvisionFieldTicketReviseView(APIView):
         if len(payload_ids) != len(set(payload_ids)):
             return Response({"error": "The same time entry appears more than once."}, status=400)
 
+        # The ticket's own Equipment list: replaced when sent, kept as it was when left out.
+        checked_equipment = None
+        if request.data.get("equipment") is not None:
+            equipment_serializer = TicketEquipmentSerializer(data=request.data.get("equipment"), many=True)
+            if not equipment_serializer.is_valid():
+                return Response({"error": "Check the Equipment list.", "equipment": equipment_serializer.errors}, status=400)
+            try:
+                checked_equipment = check_ticket_equipment(equipment_serializer.validated_data, lem.project.workspace_id)
+            except ValueError as exc:
+                return Response({"error": str(exc), "equipment": [str(exc)]}, status=400)
+
         try:
             with transaction.atomic():
-                return self._revise(request, lem, rows, payload_ids)
+                return self._revise(request, lem, rows, payload_ids, checked_equipment)
         except ValueError as exc:
             return Response({"error": str(exc)}, status=400)
         except _PdfFailed as exc:
             return Response({"error": f"PDF generation failed: {exc}"}, status=500)
 
-    def _revise(self, request, lem, rows, payload_ids):
+    def _revise(self, request, lem, rows, payload_ids, checked_equipment=None):
         # Lock the ticket so two admins revising at once get R01 and R02, not two R01s.
         lem = (
             LEMReport.objects.select_for_update(of=("self",))
@@ -1450,6 +1485,9 @@ class EnvisionFieldTicketReviseView(APIView):
                 time_entry_ids=[str(i) for i in existing], created_by=lem.requester,
             )
             LEMRevision.objects.filter(pk=original.pk).update(created_at=lem.created_at)
+
+        if checked_equipment is not None:
+            replace_ticket_equipment(lem, checked_equipment)
 
         final_ids = []
         approvals = {}
@@ -1523,7 +1561,8 @@ class EnvisionFieldTicketReviseView(APIView):
         # A revision stays on the ticket's BOSS template unless a different one is asked for.
         template = request.data.get("template") or lem.template or previous.get("boss_template") or DEFAULT_TEMPLATE
         pdf_data["boss_template"] = template
-        pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=lem.requester)
+        pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=lem.requester,
+                                                  ticket_equipment=ticket_equipment_of(lem))
         try:
             pdf_buffer, filename = _field_ticket_pdf(lem, pdf_data)
         except Exception as exc:

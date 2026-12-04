@@ -1,5 +1,6 @@
 import uuid
 from decimal import Decimal
+from django.conf import settings
 from django.db import models
 
 from time_entries.models import TimeEntry
@@ -67,7 +68,13 @@ class OrganizationAsset(SoftDeleteModel):
 
 class AssetUsage(SoftDeleteModel):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    time_entry = models.ForeignKey(TimeEntry, on_delete=models.CASCADE, related_name="asset_usages")
+    # On a person's time entry (their card on a field ticket, or the timesheet) ...
+    time_entry = models.ForeignKey(TimeEntry, on_delete=models.CASCADE, related_name="asset_usages", null=True, blank=True)
+    # ... or on a field ticket itself (its Equipment list: not anyone's time), with an optional operator.
+    lem_report = models.ForeignKey("reports.LEMReport", on_delete=models.CASCADE, null=True, blank=True,
+                                   related_name="ticket_equipment")
+    operator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+                                 related_name="+")
     asset = models.ForeignKey(OrganizationAsset, on_delete=models.CASCADE)
     quantity_used = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     # Hourly items on a field ticket: the regular / overtime / double-time hours typed for this item (they add up to

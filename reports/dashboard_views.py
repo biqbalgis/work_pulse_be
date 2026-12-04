@@ -238,7 +238,7 @@ class DashboardFieldTicketsView(APIView):
             is_deleted=False,
         ).exclude(project__isnull=True).select_related("project").prefetch_related(
             # each entry's project too: is_billable_to_client reads it (was one query per entry)
-            "time_entries__asset_usages", "time_entries__project")
+            "time_entries__asset_usages", "time_entries__project", "ticket_equipment")
 
         project_id = request.GET.get("project")
         if project_id:
@@ -262,6 +262,13 @@ class DashboardFieldTicketsView(APIView):
             asset_cost = sum(
                 (au.cost or Decimal(0)) for e in billable_entries for au in e.asset_usages.all()
             )
+            # The ticket's own Equipment list (not on anyone's time): on a billable project, under its operator.
+            if lem.project.billable:
+                asset_cost += sum(
+                    (au.cost or Decimal(0)) for au in lem.ticket_equipment.all()
+                    if not au.is_deleted and au.time_entry_id is None
+                    and (not user_id or str(au.operator_id) == str(user_id))
+                )
 
             bucket = by_project.setdefault(lem.project_id, {
                 "project_id": str(lem.project_id),
@@ -308,6 +315,26 @@ class DashboardAssetCostsView(APIView):
             if not usage.time_entry.is_billable_to_client:
                 continue  # non-billable time carries no cost
             project = usage.time_entry.project
+            bucket = by_project.setdefault(project.id, {
+                "project_id": str(project.id),
+                "project_name": project.name,
+                "assets": {},
+            })
+            bucket["assets"].setdefault(usage.asset.name, Decimal(0))
+            bucket["assets"][usage.asset.name] += usage.cost or Decimal(0)
+
+        # Equipment entered in field tickets' Equipment lists (on the ticket, not anyone's time).
+        ticket_qs = AssetUsage.objects.filter(
+            time_entry__isnull=True, lem_report__isnull=False, lem_report__is_deleted=False,
+            lem_report__project__workspace_id__in=workspace_ids, lem_report__lem_date__range=[start, end],
+            lem_report__project__billable=True,
+        ).select_related("asset", "lem_report__project")
+        if project_id:
+            ticket_qs = ticket_qs.filter(lem_report__project_id=project_id)
+        if user_id:
+            ticket_qs = ticket_qs.filter(operator_id=user_id)
+        for usage in ticket_qs:
+            project = usage.lem_report.project
             bucket = by_project.setdefault(project.id, {
                 "project_id": str(project.id),
                 "project_name": project.name,

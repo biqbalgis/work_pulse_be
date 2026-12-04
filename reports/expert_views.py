@@ -161,6 +161,26 @@ class Filters:
             ).distinct()
         return qs
 
+    def ticket_equipment(self):
+        """Equipment entered in field tickets' Equipment lists (on the ticket, not anyone's time) in the period, with
+        the same project / client / employee (operator) filters. Approved-only: on approved tickets."""
+        from organization_asset.models import AssetUsage
+
+        qs = AssetUsage.objects.filter(
+            time_entry__isnull=True, lem_report__isnull=False, lem_report__is_deleted=False,
+            lem_report__project__workspace_id=self.workspace_id,
+            lem_report__lem_date__gte=self.date_from, lem_report__lem_date__lte=self.date_to,
+        )
+        if self.projects:
+            qs = qs.filter(lem_report__project_id__in=self.projects)
+        if self.clients:
+            qs = qs.filter(lem_report__project__client_id__in=self.clients)
+        if self.employees:
+            qs = qs.filter(operator_id__in=self.employees)
+        if self.approved_only:
+            qs = qs.filter(lem_report__status="approved")
+        return qs.select_related("asset", "operator", "lem_report__project__client")
+
     def entries(self, use_work=True, approved=None):
         """Entries in the period matching every filter (the work filter optional; `approved` overrides the
         approved-only filter)."""
@@ -368,6 +388,52 @@ class ExpertProfitabilityView(_ExpertView):
         def bucket(store, key, seed):
             return store.setdefault(key, {**seed, "billed": ZERO, "cost": ZERO, "quantity": ZERO, "hours": ZERO, "_entries": set()})
 
+        def charge(usage, entry, project, person_key, person_name, entry_key, entry_hours):
+            nonlocal totals
+            asset = usage.asset
+            quantity = usage_quantity(usage, entry)
+            billed = Decimal(usage.cost or 0)
+            cost = usage_cost(usage, entry)
+            if cost is None:
+                missing = missing_cost.setdefault(asset.id, {"name": asset.name, "billed": ZERO})
+                missing["billed"] += billed
+                cost = ZERO
+            totals["billed"] += billed
+            totals["cost"] += cost
+            totals["billed_equipment" if asset.is_equipment else "billed_rates"] += billed
+            rows = (
+                bucket(jobs, project.id if project else None, {
+                    "project_id": str(project.id) if project else None,
+                    "name": project.name if project else "No project",
+                    "code": (project.job_code or "") if project else "",
+                    "client": project.client.name if project and project.client else "",
+                }),
+                bucket(people, person_key, {"user_id": str(person_key) if person_key else None, "name": person_name}),
+                bucket(items, asset.id, {
+                    "asset_id": str(asset.id), "name": asset.name,
+                    "kind": "equipment" if asset.is_equipment else "rate",
+                    "unit": "h" if asset.charge_type == "hourly" else "unit",
+                    "rate": _money(asset.hourly_rate if asset.charge_type == "hourly" else asset.quantity_rate),
+                    "cost_rate": _money(asset.cost_rate) if asset.cost_rate is not None else None,
+                }),
+            )
+            for row in rows:
+                row["billed"] += billed
+                row["cost"] += cost
+                row["quantity"] += quantity
+                if entry_key is not None and entry_key not in row["_entries"]:
+                    row["_entries"].add(entry_key)
+                    row["hours"] += entry_hours
+
+        # Equipment entered in tickets' Equipment lists: billed like any other charge; under its operator, if any.
+        for usage in filters.ticket_equipment():
+            project = usage.lem_report.project
+            if project is not None and not project.billable:
+                continue
+            person = usage.operator
+            charge(usage, None, project, person.pk if person else None,
+                   (person.get_full_name() or person.email) if person else "No operator (ticket equipment)", None, ZERO)
+
         for entry in filters.entries(use_work=False):
             if not entry.is_billable_to_client:
                 continue
@@ -378,42 +444,8 @@ class ExpertProfitabilityView(_ExpertView):
                 unpriced_hours += entry_hours
             project = entry.project
             for usage in usages:
-                asset = usage.asset
-                quantity = usage_quantity(usage, entry)
-                billed = Decimal(usage.cost or 0)
-                cost = usage_cost(usage, entry)
-                if cost is None:
-                    missing = missing_cost.setdefault(asset.id, {"name": asset.name, "billed": ZERO})
-                    missing["billed"] += billed
-                    cost = ZERO
-                totals["billed"] += billed
-                totals["cost"] += cost
-                totals["billed_equipment" if asset.is_equipment else "billed_rates"] += billed
-                rows = (
-                    bucket(jobs, project.id if project else None, {
-                        "project_id": str(project.id) if project else None,
-                        "name": project.name if project else "No project",
-                        "code": (project.job_code or "") if project else "",
-                        "client": project.client.name if project and project.client else "",
-                    }),
-                    bucket(people, entry.user_id, {
-                        "user_id": str(entry.user_id), "name": entry.user.get_full_name() or entry.user.email,
-                    }),
-                    bucket(items, asset.id, {
-                        "asset_id": str(asset.id), "name": asset.name,
-                        "kind": "equipment" if asset.is_equipment else "rate",
-                        "unit": "h" if asset.charge_type == "hourly" else "unit",
-                        "rate": _money(asset.hourly_rate if asset.charge_type == "hourly" else asset.quantity_rate),
-                        "cost_rate": _money(asset.cost_rate) if asset.cost_rate is not None else None,
-                    }),
-                )
-                for row in rows:
-                    row["billed"] += billed
-                    row["cost"] += cost
-                    row["quantity"] += quantity
-                    if entry.id not in row["_entries"]:
-                        row["_entries"].add(entry.id)
-                        row["hours"] += entry_hours
+                charge(usage, entry, project, entry.user_id, entry.user.get_full_name() or entry.user.email,
+                       entry.id, entry_hours)
 
         def finish(row, keep_quantity=False):
             margin = row["billed"] - row["cost"]

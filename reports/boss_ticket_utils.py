@@ -91,12 +91,12 @@ def _usage_parts(usage, quantity, split):
     as its person's time."""
     if getattr(usage, "has_split", False):
         return {key: Decimal(getattr(usage, f"{key}_quantity") or 0) for key in ("rt", "ot", "dt")}
-    if not split.total:
+    if split is None or not split.total:
         return {"rt": quantity, "ot": Decimal("0"), "dt": Decimal("0")}
     return {key: quantity * getattr(split, key) / split.total for key in ("rt", "ot", "dt")}
 
 
-def build_boss_ticket_data(entries, project, task, prepared_by=None):
+def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equipment=()):
     """Everything the templates print, from a field ticket's TimeEntry rows (with user, job_title and
     asset_usages__asset loaded). Values are already formatted strings so they can be stored as JSON."""
     entries = list(entries)
@@ -155,10 +155,12 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None):
     # ── Equipment: one row per asset ─────────────────────────────────────
     equipment = OrderedDict()
     rates = OrderedDict()  # rate sheet items that are not equipment (e.g. OPFC): one row per item + person
-    for entry in entries:
-        for usage in entry.asset_usages.all():
+    # Equipment on people's time, then the ticket's own Equipment list (no time entry; an optional operator).
+    lines = [(usage, entry) for entry in entries for usage in entry.asset_usages.all()]
+    lines += [(usage, None) for usage in ticket_equipment]
+    for usage, entry in lines:
             asset = usage.asset
-            if not asset.is_equipment:
+            if entry is not None and not asset.is_equipment:
                 _add_rate_usage(rates, usage, entry, splits[entry.id])
                 continue
             row = equipment.setdefault(asset.id, {
@@ -175,17 +177,18 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None):
             })
             if usage.quantity_used is not None:
                 quantity = Decimal(usage.quantity_used)
-            elif row["hourly"]:
+            elif row["hourly"] and entry is not None:
                 quantity = Decimal(entry.duration) / 60
             else:
                 quantity = Decimal("0")
             row["quantity"] += quantity
             if row["hourly"]:
-                for key, part in _usage_parts(usage, quantity, splits[entry.id]).items():
+                for key, part in _usage_parts(usage, quantity, splits[entry.id] if entry else None).items():
                     row[key] += part
             row["amount"] += Decimal(usage.cost or 0)
-            operator = entry.user.get_full_name() or entry.user.email
-            if operator not in row["operators"]:
+            person = entry.user if entry is not None else usage.operator
+            operator = (person.get_full_name() or person.email) if person is not None else ""
+            if operator and operator not in row["operators"]:
                 row["operators"].append(operator)
 
     equipment_rows = []
