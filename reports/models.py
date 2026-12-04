@@ -136,7 +136,8 @@ class LEMReport(SoftDeleteModel):
     def ticket_number_for(self, revision):
         day = self.lem_date or (timezone.localtime(self.created_at).date() if self.created_at else None)
         base = format_display_number(self.lem_number, revision)
-        return f"{day:%y}-{base}" if day else base
+        # A typed client number like "EA-365" is shown as typed; our own numbers get the ticket's year in front.
+        return f"{day:%y}-{base}" if day and base[:1].isdigit() else base
 
     def __str__(self):
         return self.lem_number

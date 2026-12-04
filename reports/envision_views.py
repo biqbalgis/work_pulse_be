@@ -373,16 +373,30 @@ class EnvisionLEMReportView(APIView):
 
 # A LEM number typed by the user: the number people see, "<yy>-<6 digits>" (e.g. "26-100235").
 TYPED_LEM_NUMBER = re.compile(r"^(\d{2})-(\d{6})$")
+# A client's own ticket number, e.g. "EA-365": letters, a dash, digits. Shown as typed (no year in front).
+LETTER_LEM_NUMBER = re.compile(r"^([A-Z]{1,4})-(\d{1,8})$")
+# Letter codes that would read as one of our own series when looked up.
+RESERVED_LETTER_CODES = {"FT", "FTF", "CT", "LEM"}
 
 
 def _typed_lem_number(raw, workspace, ticket_date, prefix):
     """The stored lem_number ("FTF-100235") for a LEM number the user typed ("26-100235"), or (None, error).
     The year must be the ticket date's (it is printed from lem_date), and the number must not be used by any
     ticket in the workspace — voided ones included, since numbers are never reused."""
-    text = re.sub(r"\s+", "", raw or "")
+    text = re.sub(r"\s+", "", raw or "").upper()
+    letters = LETTER_LEM_NUMBER.match(text)
+    if letters:
+        if letters.group(1) in RESERVED_LETTER_CODES:
+            return None, f"{letters.group(1)}- is used for our own ticket numbers. Use a different code."
+        if int(letters.group(2)) == 0:
+            return None, "The LEM number can't be 0."
+        taken = ticket_with_number(workspace, text)
+        if taken:
+            return None, taken_message(text, taken)
+        return f"{prefix}{text}", None
     match = TYPED_LEM_NUMBER.match(text)
     if not match:
-        return None, "Enter the LEM number as YY-NNNNNN, e.g. 26-100235."
+        return None, "Enter the LEM number as YY-NNNNNN (e.g. 26-100235) or a code like EA-365."
     year, sequence = match.groups()
     if int(sequence) == 0:
         return None, "The LEM number can't be 000000."
@@ -1007,7 +1021,7 @@ class EnvisionLEMSearchView(APIView):
             return Response({"error": "lem_number query parameter is required"}, status=400)
 
         # Normalise: strip a "26-" year and the FTF- prefix if the caller included them, then re-add FTF-
-        digits = split_year_prefix(raw)[0].replace(self.FTF_PREFIX, "").strip()
+        digits = split_year_prefix(raw)[0].upper().replace(self.FTF_PREFIX, "").strip()
         db_key = f"{self.FTF_PREFIX}{digits}"
 
         report = _lems_visible_to(request.user).select_related("project__workspace").filter(lem_number=db_key).first()
@@ -1154,7 +1168,7 @@ class EnvisionLEMVoidView(APIView):
         outright (returns None -> 404) — it must never be silently stripped
         and re-looked-up as FTF-, which would void a same-numbered but
         completely unrelated ticket."""
-        raw = raw.strip()
+        raw = raw.strip().upper()
         lems = _lems_visible_to(user)
         if raw.startswith(self.FTF_PREFIX) or raw.startswith(self.FT_PREFIX):
             return lems.filter(lem_number=raw).first()
@@ -1182,7 +1196,7 @@ def _lems_visible_to(user):
 def _find_field_ticket_lem(raw, user):
     """FT-/FTF- numbers exactly as given; bare digits default to the FTF- series (same rule as the void
     endpoint); CT-/LEM- numbers are never revisable and never match. Only `user`'s workspaces are searched."""
-    raw = split_year_prefix(raw)[0]
+    raw = split_year_prefix(raw)[0].upper()
     lems = _lems_visible_to(user).select_related("project__workspace", "requester")
     if raw.startswith("FTF-") or raw.startswith("FT-"):
         return lems.filter(lem_number=raw).first()

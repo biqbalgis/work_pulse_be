@@ -337,7 +337,8 @@ def render_boss_ticket(template, ticket_number, ticket_date, data):
     try:
         day = date_cls.fromisoformat(ticket_date)
         printed_date = f"{day:%b} {day.day}, {day.year}"
-        printed_number = f"{day:%y}-{ticket_number}"
+        # A typed client number like "EA-365" prints as typed; our own numbers get the year in front.
+        printed_number = f"{day:%y}-{ticket_number}" if str(ticket_number)[:1].isdigit() else ticket_number
     except (TypeError, ValueError):
         printed_date = ticket_date or ""
         printed_number = ticket_number
