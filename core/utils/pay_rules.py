@@ -98,6 +98,10 @@ def entry_day(entry):
     return utc_to_envision_local(start).date()
 
 
+def _typed_split(entry):
+    return getattr(entry, "rt_hours", None) is not None or getattr(entry, "ot_hours", None) is not None
+
+
 def split_day(entries, holiday_name=None):
     """{entry id: Split} for one person's entries on one day, in the order they were worked. Entries that start at
     the same moment (one day split across jobs) have no real order, so they share the split in proportion to their
@@ -108,7 +112,16 @@ def split_day(entries, holiday_name=None):
     for entry in entries:
         by_start[entry.start_time].append(entry)
     for start in sorted(by_start):
-        group = by_start[start]
+        # Field ticket rows whose regular / overtime hours were typed keep exactly those (no double time); their
+        # hours still count toward the day's first 8 for the rows after them.
+        manual = [e for e in by_start[start] if _typed_split(e)]
+        for entry in manual:
+            result[entry.id] = Split(rt=Decimal(entry.rt_hours or 0), ot=Decimal(entry.ot_hours or 0), dt=ZERO,
+                                     holiday=bool(holiday_name), holiday_name=holiday_name or "")
+            used += _hours(entry)
+        group = [e for e in by_start[start] if not _typed_split(e)]
+        if not group:
+            continue
         group_hours = sum((_hours(e) for e in group), ZERO)
         first = min(group_hours, max(DAILY_RT_HOURS - used, ZERO))  # the part within the day's first 8 hours
         used += group_hours
@@ -146,7 +159,7 @@ def day_context(entries):
     return list(TimeEntry.objects.filter(
         user_id__in={user for user, _ in days}, is_deleted=False,
         **local_day_range("start_time", min(dates) - timedelta(days=1), max(dates) + timedelta(days=1)),
-    ).only("id", "user_id", "workspace_id", "start_time", "duration"))
+    ).only("id", "user_id", "workspace_id", "start_time", "duration", "rt_hours", "ot_hours"))
 
 
 def split_entries(entries, context=None, per_ticket=False):
@@ -169,7 +182,7 @@ def split_entries(entries, context=None, per_ticket=False):
         context = TimeEntry.objects.filter(
             user_id__in=users, is_deleted=False,
             **local_day_range("start_time", min(dates) - timedelta(days=1), max(dates) + timedelta(days=1)),
-        ).only("id", "user_id", "workspace_id", "start_time", "duration")
+        ).only("id", "user_id", "workspace_id", "start_time", "duration", "rt_hours", "ot_hours")
     pool = {e.id: e for e in list(context) + entries if (e.user_id, entry_day(e)) in days}
     tickets = ticket_of(pool) if per_ticket else {}
     grouped = defaultdict(list)
@@ -203,13 +216,22 @@ def labour_amount(hourly_rate, split):
 
 
 def usage_amount(usage, entry, split):
-    """What an asset usage bills: rate x quantity, with the day's premium on hourly crew rates."""
+    """What an asset usage bills. Hourly items with typed RT / OT / DT hours: each part at the item's own rate.
+    Otherwise the hours follow the person's split: at the item's OT / DT rates when it has them, else (as before
+    those rates existed) the regular rate, with the day's premium on hourly crew rates."""
     asset = usage.asset
-    if asset.charge_type == "hourly":
+    if asset.charge_type == "hourly" and getattr(usage, "has_split", False):
+        amount = usage.split_amount()
+    elif asset.charge_type == "hourly":
         hours = Decimal(usage.quantity_used) if usage.quantity_used is not None else _hours(entry)
-        amount = Decimal(asset.hourly_rate or 0) * hours
-        if _is_premium_rate(asset):
-            amount *= split.factor
+        if asset.overtime_rate is not None or asset.double_time_rate is not None:
+            total = split.total or ZERO
+            amount = sum((hours * (getattr(split, part) / total if total else (1 if part == "rt" else 0))
+                          * asset.rate_for(part) for part in ("rt", "ot", "dt")), ZERO)
+        else:
+            amount = Decimal(asset.hourly_rate or 0) * hours
+            if _is_premium_rate(asset):
+                amount *= split.factor
     else:
         amount = Decimal(usage.quantity_used or 0) * Decimal(asset.quantity_rate or 0)
     return amount.quantize(HUNDREDTH)

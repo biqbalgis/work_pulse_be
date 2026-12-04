@@ -26,7 +26,11 @@ class OrganizationAsset(SoftDeleteModel):
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True)
     charge_type = models.CharField(max_length=20, choices=CHARGE_TYPE)
+    # The regular-time (RT) hourly rate. Overtime and double-time hours are charged at their own rates; a blank one
+    # charges the regular rate (rate_for).
     hourly_rate = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    overtime_rate = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    double_time_rate = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     quantity_rate = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     total_quantity = models.PositiveIntegerField(default=0, null=True, blank=True)
     # Equipment (dozer, grader, ...) vs a rate such as OPFC (one person field crew). On a field ticket
@@ -51,15 +55,40 @@ class OrganizationAsset(SoftDeleteModel):
     def __str__(self):
         return "{} ({})".format(self.name, self.get_charge_type_display())
 
+    def rate_for(self, part):
+        """The hourly rate for "rt", "ot" or "dt" hours; a blank OT / DT rate is the regular rate."""
+        regular = Decimal(self.hourly_rate or 0)
+        if part == "ot" and self.overtime_rate is not None:
+            return Decimal(self.overtime_rate)
+        if part == "dt" and self.double_time_rate is not None:
+            return Decimal(self.double_time_rate)
+        return regular
+
 
 class AssetUsage(SoftDeleteModel):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     time_entry = models.ForeignKey(TimeEntry, on_delete=models.CASCADE, related_name="asset_usages")
     asset = models.ForeignKey(OrganizationAsset, on_delete=models.CASCADE)
     quantity_used = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    # Hourly items on a field ticket: the regular / overtime / double-time hours typed for this item (they add up to
+    # quantity_used), each charged at the item's own rate. Blank: the hours follow the person's split.
+    rt_quantity = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    ot_quantity = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    dt_quantity = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     cost = models.DecimalField(max_digits=12, decimal_places=2, default=0)
 
+    @property
+    def has_split(self):
+        return any(v is not None for v in (self.rt_quantity, self.ot_quantity, self.dt_quantity))
+
+    def split_amount(self):
+        """RT x RT rate + OT x OT rate + DT x DT rate, for an hourly usage with typed RT/OT/DT hours."""
+        return sum((Decimal(getattr(self, f"{part}_quantity") or 0) * self.asset.rate_for(part)
+                    for part in ("rt", "ot", "dt")), Decimal("0"))
+
     def calculate_cost(self, duration_hours):
+        if self.asset.charge_type == "hourly" and self.has_split:
+            return self.split_amount()
         if self.asset.charge_type == "hourly":
             usage_hours = self.quantity_used if self.quantity_used is not None else Decimal(duration_hours)
             return Decimal(self.asset.hourly_rate) * Decimal(usage_hours)

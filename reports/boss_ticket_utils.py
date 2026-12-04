@@ -78,11 +78,20 @@ def _add_rate_usage(rates, usage, entry, split):
     else:
         quantity = Decimal("0")
     row["quantity"] += quantity
-    if hourly and split.total:
-        # A crew rate's hours fall in the same regular / overtime / double-time shares as its person's time.
-        for key in ("rt", "ot", "dt"):
-            row[key] += quantity * getattr(split, key) / split.total
+    if hourly:
+        for key, part in _usage_parts(usage, quantity, split).items():
+            row[key] += part
     row["amount"] += Decimal(usage.cost or 0)
+
+
+def _usage_parts(usage, quantity, split):
+    """An hourly item's regular / overtime / double-time hours: as typed on the ticket, else in the same shares
+    as its person's time."""
+    if getattr(usage, "has_split", False):
+        return {key: Decimal(getattr(usage, f"{key}_quantity") or 0) for key in ("rt", "ot", "dt")}
+    if not split.total:
+        return {"rt": quantity, "ot": Decimal("0"), "dt": Decimal("0")}
+    return {key: quantity * getattr(split, key) / split.total for key in ("rt", "ot", "dt")}
 
 
 def build_boss_ticket_data(entries, project, task, prepared_by=None):
@@ -155,13 +164,22 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None):
                 "hourly": asset.charge_type == "hourly",
                 "rate": Decimal((asset.hourly_rate if asset.charge_type == "hourly" else asset.quantity_rate) or 0),
                 "quantity": Decimal("0"),
+                "rt": Decimal("0"),
+                "ot": Decimal("0"),
+                "dt": Decimal("0"),
                 "amount": Decimal("0"),
                 "operators": [],
             })
             if usage.quantity_used is not None:
-                row["quantity"] += Decimal(usage.quantity_used)
+                quantity = Decimal(usage.quantity_used)
             elif row["hourly"]:
-                row["quantity"] += Decimal(entry.duration) / 60
+                quantity = Decimal(entry.duration) / 60
+            else:
+                quantity = Decimal("0")
+            row["quantity"] += quantity
+            if row["hourly"]:
+                for key, part in _usage_parts(usage, quantity, splits[entry.id]).items():
+                    row[key] += part
             row["amount"] += Decimal(usage.cost or 0)
             operator = entry.user.get_full_name() or entry.user.email
             if operator not in row["operators"]:
@@ -177,6 +195,10 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None):
             "uom": "Hour" if row["hourly"] else "Qty",
             "rate": _money(row["rate"]) if row["rate"] else "",
             "quantity": _hours(row["quantity"]),
+            # Hourly equipment: its regular / overtime / double-time hours (the PDF shows them after the total).
+            "rt": _hours(row["rt"]) if row["hourly"] else "",
+            "ot": _hours(row["ot"]) if row["hourly"] else "",
+            "dt": _hours(row["dt"]) if row["hourly"] else "",
             "operator": ", ".join(row["operators"]),
             "amount": _money(row["amount"]),
         })

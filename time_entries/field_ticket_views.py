@@ -80,6 +80,14 @@ def _resolve_entry_values(data, existing_entry=None):
     duration_secs  = (end_dt - start_dt).total_seconds()
     duration_hours = Decimal(duration_secs / 3600).quantize(Decimal("0.01"))
 
+    # 5. Regular / overtime hours typed on the ticket: they must add up to the time worked.
+    rt_hours, ot_hours = data.get("rt_hours"), data.get("ot_hours")
+    if rt_hours is not None or ot_hours is not None:
+        rt_hours, ot_hours = Decimal(rt_hours or 0), Decimal(ot_hours or 0)
+        if abs((rt_hours + ot_hours) - duration_hours) > Decimal("0.01"):
+            raise ValueError(f"Regular ({rt_hours}) + overtime ({ot_hours}) hours must add up to the "
+                             f"{duration_hours} hours worked.")
+
     return {
         "user": target_user,
         "workspace": workspace,
@@ -89,6 +97,8 @@ def _resolve_entry_values(data, existing_entry=None):
         "end_dt": end_dt,
         "duration_minutes": int(duration_secs // 60),
         "duration_hours": duration_hours,
+        "rt_hours": rt_hours,
+        "ot_hours": ot_hours,
         "cost": labour_cost(duration_hours, hourly_rate),
     }
 
@@ -99,10 +109,15 @@ def _create_asset_usages(time_entry, assets, duration_hours):
         if not asset:
             raise ValueError(f"Asset {asset_item['asset_id']} not found.")
 
+        parts = {f"{p}_quantity": asset_item.get(f"{p}_quantity") for p in ("rt", "ot", "dt")}
+        typed = asset.charge_type == "hourly" and any(v is not None for v in parts.values())
         usage = AssetUsage.objects.create(
             time_entry=time_entry,
             asset=asset,
-            quantity_used=resolve_quantity_used(asset_item),
+            # Typed RT / OT / DT hours: the item's hours are their sum, each part charged at its own rate.
+            quantity_used=(sum((Decimal(v or 0) for v in parts.values()), Decimal("0")) if typed
+                           else resolve_quantity_used(asset_item)),
+            **({k: Decimal(v or 0) for k, v in parts.items()} if typed else {}),
         )
         usage.cost = usage.calculate_cost(duration_hours)
         usage.save()
@@ -166,6 +181,8 @@ def create_field_ticket_entry(request, data):
         duration=values["duration_minutes"],
         hourly_rate=values["hourly_rate"],
         cost=values["cost"],
+        rt_hours=values["rt_hours"],
+        ot_hours=values["ot_hours"],
         billable=data.get("billable", False),
         meals=data.get("meals", False),
         hotels=data.get("hotels", False),
@@ -214,6 +231,8 @@ def update_field_ticket_entry(request, time_entry, data):
     time_entry.duration = values["duration_minutes"]
     time_entry.hourly_rate = values["hourly_rate"]
     time_entry.cost = values["cost"]
+    time_entry.rt_hours = values["rt_hours"]
+    time_entry.ot_hours = values["ot_hours"]
     time_entry.billable = data.get("billable", False)
     time_entry.meals = data.get("meals", False)
     time_entry.hotels = data.get("hotels", False)

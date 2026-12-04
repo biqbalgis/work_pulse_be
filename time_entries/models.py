@@ -17,6 +17,11 @@ class TimeEntry(SoftDeleteModel):
     start_time = models.DateTimeField()
     end_time = models.DateTimeField(null=True, blank=True)
     duration = models.IntegerField(default=0)
+    # Regular / overtime hours typed on a field ticket (they add up to the duration). When set they are this entry's
+    # split everywhere (ticket, approvals, payroll, reports) instead of the automatic 8-hour rule
+    # (core.utils.pay_rules.split_day). Blank on timesheet time: the rule splits it.
+    rt_hours = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
+    ot_hours = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
     hourly_rate = models.DecimalField(max_digits=8, decimal_places=2, null=True)  # NEW
     cost = models.DecimalField(max_digits=12, decimal_places=2, default=0)  # NEW
     billable = models.BooleanField(default=False)

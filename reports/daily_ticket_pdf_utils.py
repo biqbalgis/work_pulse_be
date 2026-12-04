@@ -353,6 +353,8 @@ def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last
     for i, row in enumerate(equipment):
         base = equipment_body_top - i * ROW_H - 12
         detail = " ".join(part for part in (row.get("quantity", ""), row.get("uom", "")) if part)
+        if row.get("ot") or row.get("dt"):  # hours past regular time: show the split
+            detail += " (" + ", ".join(f"{k.upper()} {row[k]}" for k in ("rt", "ot", "dt") if row.get(k)) + ")"
         if row.get("rate"):
             detail = f"{detail} @ {row['rate']}".strip()
         label = f"{row.get('name', '')} ({detail})" if detail else row.get("name", "")

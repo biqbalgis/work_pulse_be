@@ -182,7 +182,7 @@ class Filters:
         if not users:
             return {}
         everything = list(
-            self._base_entries(self.date_from, self.date_to, users).only("id", "user_id", "workspace_id", "start_time", "duration")
+            self._base_entries(self.date_from, self.date_to, users).only("id", "user_id", "workspace_id", "start_time", "duration", "rt_hours", "ot_hours")
         )
         return pay_rules.split_entries(entries, context=everything)
 
