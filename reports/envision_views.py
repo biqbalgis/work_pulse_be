@@ -1380,6 +1380,7 @@ class EnvisionFieldTicketEntriesView(APIView):
                         "item_rt_rate": str(u.asset.rate_for("rt")) if u.asset.charge_type == "hourly"
                         else (str(u.asset.quantity_rate) if u.asset.quantity_rate is not None else None),
                         "item_ot_rate": str(u.asset.rate_for("ot")) if u.asset.charge_type == "hourly" else None,
+                        "bills_labour": bool(u.bills_labour),
                     }
                     for u in e.asset_usages.all()
                 ],

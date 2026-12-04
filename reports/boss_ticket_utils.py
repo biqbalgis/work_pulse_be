@@ -109,12 +109,15 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
     # ── Labour: one row per person + job title, RT/OT/DT by the pay rules ───
     labour = OrderedDict()
     for entry in entries:
-        key = (entry.user_id, entry.job_title_id)
+        # The person's labour billed as a rate (e.g. Forman): one row with their name and the rate as classification.
+        as_rate = next((u for u in entry.asset_usages.all() if getattr(u, "bills_labour", False)), None)
+        key = (entry.user_id, ("rate", as_rate.asset_id) if as_rate else entry.job_title_id)
+        job_title = entry.job_title.name if entry.job_title and entry.job_title.name != DEFAULT_JOB_TITLE_NAME else ""
         row = labour.setdefault(key, {
             "user_id": entry.user_id,
             "name": entry.user.get_full_name() or entry.user.email,
             # The placeholder job title time gets when none was chosen isn't a classification anyone entered.
-            "classification": entry.job_title.name if entry.job_title and entry.job_title.name != DEFAULT_JOB_TITLE_NAME else "",
+            "classification": as_rate.asset.name if as_rate else job_title,
             "hours": Decimal("0"),
             "rt": Decimal("0"),
             "ot": Decimal("0"),
@@ -125,11 +128,19 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
             "hotel": False,
         })
         row["hours"] += Decimal(entry.duration) / 60
-        for part in ("rt", "ot", "dt"):
-            row[part] += getattr(splits[entry.id], part)
-        row["amount"] += Decimal(entry.cost or 0)
-        if row["rate"] is None and entry.hourly_rate is not None:
-            row["rate"] = Decimal(entry.hourly_rate)
+        if as_rate is not None:
+            quantity = Decimal(as_rate.quantity_used) if as_rate.quantity_used is not None else Decimal(entry.duration) / 60
+            for part, value in _usage_parts(as_rate, quantity, splits[entry.id]).items():
+                row[part] += value
+            row["amount"] += Decimal(as_rate.cost or 0)
+            if row["rate"] is None:
+                row["rate"] = Decimal(as_rate.rt_rate if as_rate.rt_rate is not None else as_rate.asset.hourly_rate or 0)
+        else:
+            for part in ("rt", "ot", "dt"):
+                row[part] += getattr(splits[entry.id], part)
+            row["amount"] += Decimal(entry.cost or 0)
+            if row["rate"] is None and entry.hourly_rate is not None:
+                row["rate"] = Decimal(entry.hourly_rate)
         row["meals"] = row["meals"] or entry.meals
         row["hotel"] = row["hotel"] or entry.hotels
 
@@ -156,7 +167,9 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
     equipment = OrderedDict()
     rates = OrderedDict()  # rate sheet items that are not equipment (e.g. OPFC): one row per item + person
     # Equipment on people's time, then the ticket's own Equipment list (no time entry; an optional operator).
-    lines = [(usage, entry) for entry in entries for usage in entry.asset_usages.all()]
+    # (A person's labour billed as a rate already printed on their labour row.)
+    lines = [(usage, entry) for entry in entries for usage in entry.asset_usages.all()
+             if not getattr(usage, "bills_labour", False)]
     lines += [(usage, None) for usage in ticket_equipment]
     for usage, entry in lines:
             asset = usage.asset

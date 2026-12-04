@@ -85,6 +85,9 @@ class AssetUsage(SoftDeleteModel):
     # Rates typed on the field ticket line (RT: also the per-unit rate of a quantity item). Blank: the item's own.
     rt_rate = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     ot_rate = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    # The person's own labour billed as this rate (e.g. Teddy's hours as "Forman"): the time entry carries no labour
+    # amount of its own, so the hours are billed once, under both the person and the rate.
+    bills_labour = models.BooleanField(default=False)
     cost = models.DecimalField(max_digits=12, decimal_places=2, default=0)
 
     @property

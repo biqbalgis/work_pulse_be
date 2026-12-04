@@ -34,6 +34,8 @@ class AssetUsageInputSerializer(serializers.Serializer):
     # Rates typed on the field ticket line (rt_rate is also a quantity item's per-unit rate).
     rt_rate = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
     ot_rate = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
+    # The person's labour billed as this rate (an hourly rate-sheet item that isn't equipment), e.g. "Forman".
+    bills_labour = serializers.BooleanField(required=False, default=False)
 
 
 def resolve_quantity_used(item):

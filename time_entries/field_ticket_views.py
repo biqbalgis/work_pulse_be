@@ -63,6 +63,9 @@ def _resolve_entry_values(data, existing_entry=None):
         hourly_rate = existing_entry.hourly_rate
     # Rates typed on the ticket line win over the job-title rate.
     rt_rate, ot_rate = data.get("rt_rate"), data.get("ot_rate")
+    # Labour billed as a rate (e.g. Forman): that line carries the amount, so the time itself bills nothing.
+    if any(item.get("bills_labour") for item in data.get("assets") or []):
+        rt_rate, ot_rate = Decimal("0"), Decimal("0")
     if rt_rate is not None:
         hourly_rate = Decimal(rt_rate)
 
@@ -115,10 +118,16 @@ def _resolve_entry_values(data, existing_entry=None):
 
 
 def _create_asset_usages(time_entry, assets, duration_hours):
+    labour_lines = [item for item in assets if item.get("bills_labour")]
+    if len(labour_lines) > 1:
+        raise ValueError("A person's labour can be billed as one rate only.")
     for asset_item in assets:
         asset = OrganizationAsset.objects.filter(id=asset_item["asset_id"], workspace_id=time_entry.workspace_id).first()
         if not asset:
             raise ValueError(f"Asset {asset_item['asset_id']} not found.")
+        bills_labour = bool(asset_item.get("bills_labour"))
+        if bills_labour and (asset.is_equipment or asset.charge_type != "hourly"):
+            raise ValueError(f"{asset.name} can't be used as a labour rate: pick an hourly rate such as a classification.")
 
         parts = {f"{p}_quantity": asset_item.get(f"{p}_quantity") for p in ("rt", "ot", "dt")}
         typed = asset.charge_type == "hourly" and any(v is not None for v in parts.values())
@@ -132,6 +141,7 @@ def _create_asset_usages(time_entry, assets, duration_hours):
             # Rates typed on the line (blank: the item's own rates).
             **{f"{p}_rate": Decimal(asset_item[f"{p}_rate"]) for p in ("rt", "ot")
                if asset_item.get(f"{p}_rate") is not None},
+            bills_labour=bills_labour,
         )
         usage.cost = usage.calculate_cost(duration_hours)
         usage.save()
