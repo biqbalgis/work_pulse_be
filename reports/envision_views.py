@@ -1319,6 +1319,12 @@ class EnvisionFieldTicketEntriesView(APIView):
                 "start_time": start_local.strftime("%H:%M"),
                 "end_time": end_local.strftime("%H:%M"),
                 "duration_hours": str(round(Decimal(e.duration or 0) / 60, 4).normalize()),
+                # Typed regular / overtime hours (None: split by the 8-hour rule).
+                "rt_hours": str(e.rt_hours) if e.rt_hours is not None else None,
+                "ot_hours": str(e.ot_hours) if e.ot_hours is not None else None,
+                "rt_rate": str(e.rt_rate) if e.rt_rate is not None else None,
+                "ot_rate": str(e.ot_rate) if e.ot_rate is not None else None,
+                "hourly_rate": str(e.hourly_rate) if e.hourly_rate is not None else None,
                 "billable": bool(e.billable),
                 "meals": bool(e.meals),
                 "hotels": bool(e.hotels),
@@ -1329,6 +1335,15 @@ class EnvisionFieldTicketEntriesView(APIView):
                         "charge_type": u.asset.charge_type,
                         "is_equipment": u.asset.is_equipment,
                         "quantity_used": str(u.quantity_used) if u.quantity_used is not None else None,
+                        **{f"{p}_quantity": (str(getattr(u, f"{p}_quantity"))
+                                             if getattr(u, f"{p}_quantity") is not None else None)
+                           for p in ("rt", "ot", "dt")},
+                        **{f"{p}_rate": (str(getattr(u, f"{p}_rate")) if getattr(u, f"{p}_rate") is not None else None)
+                           for p in ("rt", "ot")},
+                        # The item's own rates, for lines saved before rates were typed on the ticket.
+                        "item_rt_rate": str(u.asset.rate_for("rt")) if u.asset.charge_type == "hourly"
+                        else (str(u.asset.quantity_rate) if u.asset.quantity_rate is not None else None),
+                        "item_ot_rate": str(u.asset.rate_for("ot")) if u.asset.charge_type == "hourly" else None,
                     }
                     for u in e.asset_usages.all()
                 ],

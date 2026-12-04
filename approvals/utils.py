@@ -2,7 +2,7 @@ from collections import defaultdict
 from datetime import timedelta
 from decimal import Decimal
 
-from core.utils.pay_rules import DT_MULTIPLIER, OT_MULTIPLIER, entry_day, split_entries
+from core.utils.pay_rules import entry_day, entry_rates, split_entries
 from workspaces.models import WorkspaceMember
 
 
@@ -84,11 +84,13 @@ def calculate_rt_ot_and_cost(approval_items, workspace=None, splits=None, billed
         entry = item.time_entry
         split = splits[entry.id]
         bill = billed[entry.id]
-        hourly = Decimal(entry.hourly_rate or 0) if entry.is_billable_to_client else Decimal("0")
+        # RT / OT / DT rates: typed on the ticket line, else the job-title rate with the premiums.
+        rates = entry_rates(entry) if entry.is_billable_to_client else None
+        rt_rate, ot_rate, dt_rate = rates or (Decimal("0"), Decimal("0"), Decimal("0"))
         costs = {
-            "rt_cost": hourly * bill.rt,
-            "ot_cost": hourly * OT_MULTIPLIER * bill.ot,
-            "dt_cost": hourly * DT_MULTIPLIER * bill.dt,
+            "rt_cost": rt_rate * bill.rt,
+            "ot_cost": ot_rate * bill.ot,
+            "dt_cost": dt_rate * bill.dt,
         }
         bucket = breakdown[(entry_day(entry), entry.project.name if entry.project else None)]
         bucket["total"] += split.total

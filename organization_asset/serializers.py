@@ -13,8 +13,14 @@ class OrganizationAssetSerializer(serializers.ModelSerializer):
 
     def validate(self, data):
         charge_type = data.get("charge_type") or (self.instance.charge_type if self.instance else None)
-        if charge_type == "hourly" and not data.get("hourly_rate"):
+        # The regular (RT) rate: from this request, else (a partial update) the one already saved.
+        hourly_rate = data["hourly_rate"] if "hourly_rate" in data else (self.instance.hourly_rate if self.instance else None)
+        if charge_type == "hourly" and not hourly_rate:
             raise serializers.ValidationError("Hourly assets require hourly_rate.")
+        # Overtime / double-time rates are optional (blank = the regular rate) and only for hourly items.
+        if charge_type != "hourly":
+            data["overtime_rate"] = None
+            data["double_time_rate"] = None
 
         project = data.get("project", self.instance.project if self.instance else None)
         name = data.get("name", self.instance.name if self.instance else None)

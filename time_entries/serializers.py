@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from rest_framework import serializers
 from django.utils import timezone
 
@@ -25,6 +27,13 @@ class AssetUsageInputSerializer(serializers.Serializer):
     # See resolve_quantity_used() below.
     quantity_used = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True)
     hours_used = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True)
+    # Hourly items on a field ticket: regular / overtime / double-time hours typed separately (see AssetUsage).
+    rt_quantity = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
+    ot_quantity = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
+    dt_quantity = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
+    # Rates typed on the field ticket line (rt_rate is also a quantity item's per-unit rate).
+    rt_rate = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
+    ot_rate = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
 
 
 def resolve_quantity_used(item):
@@ -124,6 +133,12 @@ class FieldTicketEntrySerializer(serializers.Serializer):
     billable    = serializers.BooleanField(default=False)
     meals       = serializers.BooleanField(default=False)
     hotels      = serializers.BooleanField(default=False)
+    # Regular / overtime hours typed on the ticket (add up to end - start). Blank: the 8-hour rule splits them.
+    rt_hours    = serializers.DecimalField(max_digits=6, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
+    ot_hours    = serializers.DecimalField(max_digits=6, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
+    # Regular / overtime hourly rates typed on the line (labour = RT h x RT rate + OT h x OT rate).
+    rt_rate     = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
+    ot_rate     = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
     assets      = AssetUsageInputSerializer(many=True, required=False, default=list)
 
 
