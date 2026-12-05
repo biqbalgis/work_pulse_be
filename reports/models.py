@@ -12,7 +12,9 @@ from core.utils.envision_time import ENVISION_TZ
 User = get_user_model()
 
 class LEMReport(SoftDeleteModel):
-    lem_number = models.CharField(max_length=20, editable=False)
+    lem_number = models.CharField(max_length=40, editable=False)
+    # The LEM number was typed by the user ("26-001", "EA-456"...): shown and printed exactly as typed, no year added.
+    number_as_typed = models.BooleanField(default=False)
     requester  = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
     project    = models.ForeignKey("projects.Project", on_delete=models.SET_NULL, null=True, blank=True)
     task       = models.ForeignKey("tasks.Task", on_delete=models.SET_NULL, null=True, blank=True)
@@ -136,8 +138,10 @@ class LEMReport(SoftDeleteModel):
     def ticket_number_for(self, revision):
         day = self.lem_date or (timezone.localtime(self.created_at).date() if self.created_at else None)
         base = format_display_number(self.lem_number, revision)
-        # A typed client number like "EA-365" is shown as typed; our own numbers get the ticket's year in front.
-        return f"{day:%y}-{base}" if day and base[:1].isdigit() else base
+        # A typed number ("26-001", "EA-365") is shown as typed; our own numbers get the ticket's year in front.
+        if self.number_as_typed or not base[:1].isdigit():
+            return base
+        return f"{day:%y}-{base}" if day else base
 
     def __str__(self):
         return self.lem_number

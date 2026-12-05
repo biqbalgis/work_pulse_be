@@ -89,7 +89,7 @@ def _field_ticket_pdf(lem, report_data):
         data = boss_data_from_snapshot(report_data, lem.project)
     number = report_data.get("lem_number") or lem.display_number
     day = report_data.get("lem_date") or (str(lem.lem_date) if lem.lem_date else "")
-    return render_boss_ticket(template, number, day, data)
+    return render_boss_ticket(template, number, day, data, as_typed=lem.number_as_typed)
 
 
 def _invalid_template_response(template):
@@ -372,41 +372,27 @@ class EnvisionLEMReportView(APIView):
 
 
 # A LEM number typed by the user: the number people see, "<yy>-<6 digits>" (e.g. "26-100235").
-TYPED_LEM_NUMBER = re.compile(r"^(\d{2})-(\d{6})$")
-# A client's own ticket number, e.g. "EA-365": letters, a dash, digits. Shown as typed (no year in front).
-LETTER_LEM_NUMBER = re.compile(r"^([A-Z]{1,4})-(\d{1,8})$")
-# Letter codes that would read as one of our own series when looked up.
-RESERVED_LETTER_CODES = {"FT", "FTF", "CT", "LEM"}
+# A typed LEM number can be anything ("26-001", "26-00001", "EA-456", "VB-234"...) as long as no other field ticket
+# in the workspace uses it. Only characters that would break file names and links are refused.
+LEM_NUMBER_MAX_LENGTH = 30
+LEM_NUMBER_BAD_CHARACTERS = re.compile(r'[\\/?#%"<>\x00-\x1f]')
 
 
 def _typed_lem_number(raw, workspace, ticket_date, prefix):
-    """The stored lem_number ("FTF-100235") for a LEM number the user typed ("26-100235"), or (None, error).
-    The year must be the ticket date's (it is printed from lem_date), and the number must not be used by any
-    ticket in the workspace — voided ones included, since numbers are never reused."""
-    text = re.sub(r"\s+", "", raw or "").upper()
-    letters = LETTER_LEM_NUMBER.match(text)
-    if letters:
-        if letters.group(1) in RESERVED_LETTER_CODES:
-            return None, f"{letters.group(1)}- is used for our own ticket numbers. Use a different code."
-        if int(letters.group(2)) == 0:
-            return None, "The LEM number can't be 0."
-        taken = ticket_with_number(workspace, text)
-        if taken:
-            return None, taken_message(text, taken)
-        return f"{prefix}{text}", None
-    match = TYPED_LEM_NUMBER.match(text)
-    if not match:
-        return None, "Enter the LEM number as YY-NNNNNN (e.g. 26-100235) or a code like EA-365."
-    year, sequence = match.groups()
-    if int(sequence) == 0:
-        return None, "The LEM number can't be 000000."
-    if year != f"{ticket_date:%y}":
-        return None, (f"The LEM number starts with {year}, but the ticket is dated {ticket_date:%Y}. "
-                      f"Use {ticket_date:%y}-{sequence}.")
-    taken = ticket_with_number(workspace, sequence)
+    """The stored lem_number ("FTF-EA-456") for a LEM number the user typed ("EA-456"), or (None, error). Any format
+    is fine; it only has to be new: no field ticket in the workspace may show it already, voided ones included,
+    since numbers are never reused. (ticket_date is kept for older callers.)"""
+    text = (raw or "").strip()
+    if not text:
+        return None, "Enter the LEM number."
+    if len(text) > LEM_NUMBER_MAX_LENGTH:
+        return None, f"The LEM number can be at most {LEM_NUMBER_MAX_LENGTH} characters."
+    if LEM_NUMBER_BAD_CHARACTERS.search(text):
+        return None, 'The LEM number can\'t contain / \\ ? # % " < or >.'
+    taken = ticket_with_number(workspace, text)
     if taken:
-        return None, taken_message(f"{year}-{sequence}", taken)
-    return f"{prefix}{sequence}", None
+        return None, taken_message(text, taken)
+    return f"{prefix}{text}", None
 
 
 def taken_message(typed, ticket):
@@ -422,8 +408,8 @@ class EnvisionLEMNumberCheckView(APIView):
     """
     GET /api/reports/envision/lem/number-check/?lem_number=26-100235&date=2026-11-02&project=<id>
 
-    Checks a LEM number typed on the field ticket form before it is saved: the format, that the year matches the
-    ticket date, and that no field ticket in the project's workspace already uses it (voided ones included).
+    Checks a LEM number typed on the field ticket form before it is saved: any format is fine (a few characters that
+    break file names aside), as long as no field ticket in the project's workspace already uses it (voided ones included).
     Returns {"available": true} or {"available": false, "error": "..."}. Saving checks again (with the workspace
     locked), so two people typing the same number at once still can't both save it.
     """
@@ -625,7 +611,7 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         labour_rows, equipment_rows, total_cost = _build_field_ticket_labour_and_equipment(entries)
         work_description = _merge_entry_descriptions(entries)
 
-        ft_display_number = lem_report.lem_number.replace(self.FTF_DB_PREFIX, "")
+        ft_display_number = lem_report.lem_number[len(self.FTF_DB_PREFIX):]
 
         pdf_data = {
             "lem_number":       ft_display_number,
@@ -1021,10 +1007,11 @@ class EnvisionLEMSearchView(APIView):
             return Response({"error": "lem_number query parameter is required"}, status=400)
 
         # Normalise: strip a "26-" year and the FTF- prefix if the caller included them, then re-add FTF-
-        digits = split_year_prefix(raw)[0].upper().replace(self.FTF_PREFIX, "").strip()
+        digits = split_year_prefix(raw)[0].replace(self.FTF_PREFIX, "").strip()
         db_key = f"{self.FTF_PREFIX}{digits}"
 
-        report = _lems_visible_to(request.user).select_related("project__workspace").filter(lem_number=db_key).first()
+        visible = _lems_visible_to(request.user).select_related("project__workspace")
+        report = _typed_ticket(visible, raw) or visible.filter(lem_number=db_key).first()
         if not report or not _can_view_lem(request.user, report):
             return Response(
                 {"error": f"No Field Ticket LEM found for number '{digits}'"},
@@ -1084,11 +1071,12 @@ class EnvisionLEMVoidView(APIView):
     ELEVATED_ROLES = FIELD_TICKET_ADMIN_ROLES
 
     def post(self, request):
-        raw = split_year_prefix(str(request.data.get("lem_number", "")))[0]
+        typed = str(request.data.get("lem_number", "")).strip()
+        raw = split_year_prefix(typed)[0]
         if not raw:
             return Response({"error": "lem_number is required"}, status=400)
 
-        lem_report = self._find_lem(raw, request.user)
+        lem_report = _typed_ticket(_lems_visible_to(request.user), typed) or self._find_lem(raw, request.user)
         if not lem_report:
             return Response({"error": f"No LEM found for number '{raw}'"}, status=404)
         if lem_report.status == LEMReport.STATUS_INVOICED:
@@ -1168,7 +1156,7 @@ class EnvisionLEMVoidView(APIView):
         outright (returns None -> 404) — it must never be silently stripped
         and re-looked-up as FTF-, which would void a same-numbered but
         completely unrelated ticket."""
-        raw = raw.strip().upper()
+        raw = raw.strip()
         lems = _lems_visible_to(user)
         if raw.startswith(self.FTF_PREFIX) or raw.startswith(self.FT_PREFIX):
             return lems.filter(lem_number=raw).first()
@@ -1193,11 +1181,23 @@ def _lems_visible_to(user):
     return lems.filter(project__workspace_id__in=workspace_ids)
 
 
+def _typed_ticket(lems, text):
+    """The field ticket among `lems` whose typed LEM number is `text` ("EA-456", "26-001"; any upper/lower case)."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    return lems.filter(Q(lem_number__iexact=f"FTF-{text}") | Q(lem_number__iexact=f"FT-{text}")).first()
+
+
 def _find_field_ticket_lem(raw, user):
-    """FT-/FTF- numbers exactly as given; bare digits default to the FTF- series (same rule as the void
-    endpoint); CT-/LEM- numbers are never revisable and never match. Only `user`'s workspaces are searched."""
-    raw = split_year_prefix(raw)[0].upper()
+    """A typed LEM number exactly as typed; FT-/FTF- numbers exactly as given; bare digits default to the FTF-
+    series (same rule as the void endpoint); CT-/LEM- numbers are never revisable and never match. Only `user`'s
+    workspaces are searched."""
     lems = _lems_visible_to(user).select_related("project__workspace", "requester")
+    typed = _typed_ticket(lems, raw)
+    if typed:
+        return typed
+    raw = split_year_prefix(raw)[0]
     if raw.startswith("FTF-") or raw.startswith("FT-"):
         return lems.filter(lem_number=raw).first()
     if raw.startswith("CT-") or raw.startswith("LEM-"):

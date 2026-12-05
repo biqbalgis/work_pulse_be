@@ -3,6 +3,7 @@ change (not from model saves), so a notification always means someone did someth
 sends one notification instead of one per entry. Nobody is notified about their own action."""
 
 from datetime import timedelta
+from urllib.parse import quote
 
 from django.utils import timezone
 
@@ -109,5 +110,5 @@ def notify_ticket(lem, actor, kind, note=""):
     workspace = lem.project.workspace if lem.project_id else None
     # The link searches the number without its revision ("26-000062"), so it still finds the ticket once it's
     # revised again.
-    return notify(recipients, actor, kind, title, message, f"/field-tickets?ticket={lem.ticket_number_for(0)}",
+    return notify(recipients, actor, kind, title, message, f"/field-tickets?ticket={quote(lem.ticket_number_for(0))}",
                   workspace, "field_ticket", lem.id)

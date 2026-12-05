@@ -8,6 +8,7 @@ Fields the field ticket form does not capture (PO#, AFE, CVE codes, materials, .
 project's GST rate (5% unless the project says otherwise) of the ticket subtotal.
 """
 
+import re
 from collections import OrderedDict
 from datetime import date as date_cls
 from decimal import ROUND_HALF_UP, Decimal
@@ -345,17 +346,19 @@ def boss_data_from_snapshot(report_data, project=None):
     return data
 
 
-def render_boss_ticket(template, ticket_number, ticket_date, data):
+def render_boss_ticket(template, ticket_number, ticket_date, data, as_typed=False):
     """(pdf_buffer, filename) for a filled BOSS template. ticket_date is "YYYY-MM-DD"; the printed number is
     the ticket date's year + the LEM number, e.g. "000123-R01" on 2026-06-03 -> "26-000123-R01"."""
     generate_pdf, file_prefix = BOSS_TEMPLATES[template]
     try:
         day = date_cls.fromisoformat(ticket_date)
         printed_date = f"{day:%b} {day.day}, {day.year}"
-        # A typed client number like "EA-365" prints as typed; our own numbers get the year in front.
-        printed_number = f"{day:%y}-{ticket_number}" if str(ticket_number)[:1].isdigit() else ticket_number
+        # A typed number ("26-001", "EA-365") prints as typed; our own numbers get the year in front.
+        printed_number = (ticket_number if as_typed or not str(ticket_number)[:1].isdigit()
+                          else f"{day:%y}-{ticket_number}")
     except (TypeError, ValueError):
         printed_date = ticket_date or ""
         printed_number = ticket_number
     pdf_buffer = generate_pdf(printed_number, printed_date, data)
-    return pdf_buffer, f"{file_prefix}_{printed_number}_{ticket_date}.pdf"
+    safe_number = re.sub(r"[^\w.-]+", "_", str(printed_number))
+    return pdf_buffer, f"{file_prefix}_{safe_number}_{ticket_date}.pdf"

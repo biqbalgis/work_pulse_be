@@ -11,6 +11,8 @@ one workspace take their numbers one after another. Saves in other workspaces ar
 import re
 
 from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
 
 from workspaces.models import Workspace
 
@@ -26,12 +28,26 @@ class NumberTaken(Exception):
 FIELD_TICKET_PREFIXES = ("FT-", "FTF-")
 
 
-def ticket_with_number(workspace, sequence):
-    """The field ticket (any series, voided ones included: numbers are never reused) already using this 6-digit
-    number in the workspace, else None."""
+YEAR_AND_SEQUENCE = re.compile(r"^(\d{2})-(\d{6})$")
+
+
+def ticket_with_number(workspace, number):
+    """The field ticket (any series, voided ones included: numbers are never reused) in the workspace that already
+    shows this number, else None. Compared the way people read it: typed numbers ignoring upper/lower case, and
+    "26-000123" also matches our own FT-/FTF-000123 dated 2026 (shown as 26-000123)."""
+    text = (number or "").strip()
+    if not text:
+        return None
+    match = Q()
+    for prefix in FIELD_TICKET_PREFIXES:
+        match |= Q(lem_number__iexact=f"{prefix}{text}")
+    year_and_sequence = YEAR_AND_SEQUENCE.match(text)
+    if year_and_sequence:
+        yy, sequence = year_and_sequence.groups()
+        match |= Q(number_as_typed=False, lem_date__year=2000 + int(yy),
+                   lem_number__in=[f"{p}{sequence}" for p in FIELD_TICKET_PREFIXES])
     return (LEMReport.all_objects.select_related("project")
-            .filter(project__workspace=workspace, lem_number__in=[f"{p}{sequence}" for p in FIELD_TICKET_PREFIXES])
-            .first())
+            .filter(project__workspace=workspace).filter(match).first())
 
 
 def _lock_workspace(workspace):
@@ -52,15 +68,24 @@ def highest_number(workspace, prefix):
 
 
 def save_with_next_number(lem_report, workspace, prefix, typed_number=None):
-    """Give `lem_report` the next number of the `prefix` series (or `typed_number`, a full "FTF-100235" the user
-    entered) and save it, with the workspace locked so no other ticket takes the same number in between."""
+    """Give `lem_report` the next number of the `prefix` series (or `typed_number`, the stored form "FTF-EA-456" of
+    a number the user typed) and save it, with the workspace locked so no other ticket takes the same number in
+    between."""
     with transaction.atomic():
         _lock_workspace(workspace)
         if typed_number:
             if ticket_with_number(workspace, typed_number[len(prefix):]) is not None:
                 raise NumberTaken(typed_number)
             lem_report.lem_number = typed_number
+            lem_report.number_as_typed = True
         else:
-            lem_report.lem_number = f"{prefix}{highest_number(workspace, prefix) + 1:06d}"
+            # Our own next number, skipping any a user already typed (e.g. "26-000124" typed by hand).
+            day = lem_report.lem_date or timezone.localdate()
+            sequence = highest_number(workspace, prefix) + 1
+            while LEMReport.all_objects.filter(
+                    project__workspace=workspace, number_as_typed=True,
+                    lem_number__in=[f"{p}{day:%y}-{sequence:06d}" for p in FIELD_TICKET_PREFIXES]).exists():
+                sequence += 1
+            lem_report.lem_number = f"{prefix}{sequence:06d}"
         lem_report.save()
     return lem_report
