@@ -28,11 +28,14 @@ class TicketEquipmentSerializer(serializers.Serializer):
     ot_quantity = serializers.DecimalField(**_NUMBER)
     rt_rate = serializers.DecimalField(**_NUMBER)
     ot_rate = serializers.DecimalField(**_NUMBER)
+    # Multi-day tickets: the one day this line is for; blank for the whole ticket.
+    work_date = serializers.DateField(required=False, allow_null=True)
 
 
-def check_ticket_equipment(rows, workspace_id):
+def check_ticket_equipment(rows, workspace_id, first_day=None, last_day=None):
     """[(asset, operator user or None, row)] for the lines, or raises ValueError with what is wrong (checked before
-    anything is saved)."""
+    anything is saved). On a multi-day ticket (first_day .. last_day) a line's work_date must be one of its days; on
+    a one-day ticket (no last_day) lines are always for the whole ticket."""
     from django.contrib.auth import get_user_model
 
     User = get_user_model()
@@ -54,6 +57,10 @@ def check_ticket_equipment(rows, workspace_id):
                 raise ValueError(f"Equipment line {index} ({asset.name}): enter the RT and/or OT hours.")
         elif not row.get("quantity_used"):
             raise ValueError(f"Equipment line {index} ({asset.name}): enter the quantity.")
+        if row.get("work_date") and not last_day:
+            row = {**row, "work_date": None}
+        elif row.get("work_date") and not (first_day <= row["work_date"] <= last_day):
+            raise ValueError(f"Equipment line {index} ({asset.name}): its day isn't one of the ticket's days.")
         checked.append((asset, operator, row))
     return checked
 
@@ -62,7 +69,7 @@ def replace_ticket_equipment(lem, checked):
     """Make the ticket's Equipment list exactly these lines (from check_ticket_equipment)."""
     AssetUsage.all_objects.filter(lem_report=lem, time_entry__isnull=True).delete()
     for asset, operator, row in checked:
-        usage = AssetUsage(lem_report=lem, asset=asset, operator=operator,
+        usage = AssetUsage(lem_report=lem, asset=asset, operator=operator, work_date=row.get("work_date"),
                            rt_rate=row.get("rt_rate"), ot_rate=row.get("ot_rate"))
         if asset.charge_type == "hourly" and (row.get("rt_quantity") is not None or row.get("ot_quantity") is not None):
             usage.rt_quantity = Decimal(row.get("rt_quantity") or 0)
@@ -103,6 +110,7 @@ def ticket_equipment_json(lem):
             "item_rt_rate": _text(u.asset.rate_for("rt") if u.asset.charge_type == "hourly" else u.asset.quantity_rate),
             "item_ot_rate": _text(u.asset.rate_for("ot")) if u.asset.charge_type == "hourly" else None,
             "cost": _text(u.cost),
+            "work_date": u.work_date.isoformat() if u.work_date else None,
         }
         for u in ticket_equipment_of(lem)
     ]

@@ -13,7 +13,7 @@ from collections import OrderedDict
 from datetime import date as date_cls
 from decimal import ROUND_HALF_UP, Decimal
 
-from core.utils.pay_rules import DAILY_RT_HOURS, split_entries
+from core.utils.pay_rules import DAILY_RT_HOURS, entry_day, split_entries
 from projects.role_utils import DEFAULT_JOB_TITLE_NAME
 from .cost_sheet_pdf_utils import generate_cost_sheet_pdf
 from .daily_ticket_pdf_utils import generate_daily_ticket_pdf
@@ -57,11 +57,12 @@ def _hours(value):
     return f"{value.normalize():f}" if value == value.to_integral() else f"{value:.2f}".rstrip("0")
 
 
-def _add_rate_usage(rates, usage, entry, split):
+def _add_rate_usage(rates, usage, entry, split, day=None):
     asset = usage.asset
     person = entry.user.get_full_name() or entry.user.email
     hourly = asset.charge_type == "hourly"
-    row = rates.setdefault((asset.id, entry.user_id), {
+    row = rates.setdefault((day, asset.id, entry.user_id), {
+        "day": day,
         "name": asset.name,
         "person": person,
         "hourly": hourly,
@@ -97,10 +98,21 @@ def _usage_parts(usage, quantity, split):
     return {key: quantity * getattr(split, key) / split.total for key in ("rt", "ot", "dt")}
 
 
-def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equipment=()):
+def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equipment=(), multi_day=False):
     """Everything the templates print, from a field ticket's TimeEntry rows (with user, job_title and
-    asset_usages__asset loaded). Values are already formatted strings so they can be stored as JSON."""
+    asset_usages__asset loaded). Values are already formatted strings so they can be stored as JSON.
+    multi_day: the ticket covers several days, so its lines are kept apart per day (each row gets "day", and the
+    day goes in front of the activity); Equipment-list lines without a day are for the whole ticket."""
     entries = list(entries)
+    day_of = (lambda entry: entry_day(entry)) if multi_day else (lambda entry: None)
+
+    def activity(day):
+        return f"{day:%b} {day.day} · {task_name}" if day else task_name
+
+    def with_day(row, day):
+        if multi_day:
+            row["day"] = day.isoformat() if day else ""
+        return row
     pm_info = project.pm_info or {}
     task_name = task.name if task else ""
     # Regular / overtime / double time per entry by the pay rules, from this ticket's own rows only: what the form
@@ -112,9 +124,11 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
     for entry in entries:
         # The person's labour billed as a rate (e.g. Forman): one row with their name and the rate as classification.
         as_rate = next((u for u in entry.asset_usages.all() if getattr(u, "bills_labour", False)), None)
-        key = (entry.user_id, ("rate", as_rate.asset_id) if as_rate else entry.job_title_id)
+        day = day_of(entry)
+        key = (day, entry.user_id, ("rate", as_rate.asset_id) if as_rate else entry.job_title_id)
         job_title = entry.job_title.name if entry.job_title and entry.job_title.name != DEFAULT_JOB_TITLE_NAME else ""
         row = labour.setdefault(key, {
+            "day": day,
             "user_id": entry.user_id,
             "name": entry.user.get_full_name() or entry.user.email,
             # The placeholder job title time gets when none was chosen isn't a classification anyone entered.
@@ -149,10 +163,10 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
     labour_total = Decimal("0")
     for row in labour.values():
         labour_total += row["amount"]
-        labour_rows.append({
+        labour_rows.append(with_day({
             "name": row["name"],
             "classification": row["classification"],
-            "activity": task_name,
+            "activity": activity(row["day"]),
             "uom": "Hour",
             "rate": _money(row["rate"]) if row["rate"] is not None else "",
             "hours": _hours(row["hours"]),
@@ -162,7 +176,7 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
             "subsistence": ", ".join(label for label, on in (("Meals", row["meals"]), ("Hotel", row["hotel"])) if on),
             # No labour rate (the person is billed through their crew rates): no labour amount either.
             "amount": _money(row["amount"]) if row["rate"] is not None else "",
-        })
+        }, row["day"]))
 
     # ── Equipment: one row per asset ─────────────────────────────────────
     equipment = OrderedDict()
@@ -175,12 +189,15 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
     for usage, entry in lines:
             asset = usage.asset
             if entry is not None and not asset.is_equipment:
-                _add_rate_usage(rates, usage, entry, splits[entry.id])
+                _add_rate_usage(rates, usage, entry, splits[entry.id], day_of(entry))
                 continue
+            # A person's equipment is on their day; an Equipment-list line on its own day, or the whole ticket.
+            day = day_of(entry) if entry is not None else (getattr(usage, "work_date", None) if multi_day else None)
             rate = Decimal(usage.rt_rate if getattr(usage, "rt_rate", None) is not None
                            else (asset.hourly_rate if asset.charge_type == "hourly" else asset.quantity_rate) or 0)
             # One row per item and rate: two tool trucks at the same rate add up; at different rates they print apart.
-            row = equipment.setdefault((asset.id, rate), {
+            row = equipment.setdefault((day, asset.id, rate), {
+                "day": day,
                 "name": asset.name,
                 "hourly": asset.charge_type == "hourly",
                 "rate": rate,
@@ -211,9 +228,9 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
     equipment_total = Decimal("0")
     for row in equipment.values():
         equipment_total += row["amount"]
-        equipment_rows.append({
+        equipment_rows.append(with_day({
             "name": row["name"],
-            "activity": task_name,
+            "activity": activity(row["day"]),
             "uom": "Hour" if row["hourly"] else "Qty",
             "rate": _money(row["rate"]) if row["rate"] else "",
             "quantity": _hours(row["quantity"]),
@@ -223,16 +240,16 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
             "dt": _hours(row["dt"]) if row["hourly"] else "",
             "operator": ", ".join(row["operators"]),
             "amount": _money(row["amount"]),
-        })
+        }, row["day"]))
 
     # Rates print in the labour section and count toward the labour total.
     for row in rates.values():
         labour_total += row["amount"]
         quantity = _hours(row["quantity"])
-        labour_rows.append({
+        labour_rows.append(with_day({
             "name": f"{row['name']} - {row['person']}" + ("" if row["hourly"] or not quantity else f" x{quantity}"),
             "classification": "Rate",
-            "activity": task_name,
+            "activity": activity(row["day"]),
             "uom": "Hour" if row["hourly"] else "Qty",
             "rate": _money(row["rate"]) if row["rate"] else "",
             "hours": quantity,
@@ -241,7 +258,12 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
             "dt": _hours(row["dt"]) if row["hourly"] else "",
             "subsistence": "",
             "amount": _money(row["amount"]),
-        })
+        }, row["day"]))
+
+    if multi_day:
+        # Day by day (a stable sort keeps each day's people, then their rates, in order); whole-ticket equipment first.
+        labour_rows.sort(key=lambda row: row["day"])
+        equipment_rows.sort(key=lambda row: row["day"])
 
     descriptions = []
     for entry in entries:
@@ -346,13 +368,16 @@ def boss_data_from_snapshot(report_data, project=None):
     return data
 
 
-def render_boss_ticket(template, ticket_number, ticket_date, data, as_typed=False):
-    """(pdf_buffer, filename) for a filled BOSS template. ticket_date is "YYYY-MM-DD"; the printed number is
-    the ticket date's year + the LEM number, e.g. "000123-R01" on 2026-06-03 -> "26-000123-R01"."""
+def render_boss_ticket(template, ticket_number, ticket_date, data, as_typed=False, end_date=None):
+    """(pdf_buffer, filename) for a filled BOSS template. ticket_date is "YYYY-MM-DD" (a multi-day ticket's first
+    day, with end_date its last: printed "Nov 24 – 28, 2026"); the printed number is the ticket date's year + the
+    LEM number, e.g. "000123-R01" on 2026-06-03 -> "26-000123-R01"."""
+    from .ticket_dates import range_label
+
     generate_pdf, file_prefix = BOSS_TEMPLATES[template]
     try:
         day = date_cls.fromisoformat(ticket_date)
-        printed_date = f"{day:%b} {day.day}, {day.year}"
+        printed_date = range_label(day, end_date) if end_date else f"{day:%b} {day.day}, {day.year}"
         # A typed number ("26-001", "EA-365") prints as typed; our own numbers get the year in front.
         printed_number = (ticket_number if as_typed or not str(ticket_number)[:1].isdigit()
                           else f"{day:%y}-{ticket_number}")
@@ -361,4 +386,5 @@ def render_boss_ticket(template, ticket_number, ticket_date, data, as_typed=Fals
         printed_number = ticket_number
     pdf_buffer = generate_pdf(printed_number, printed_date, data)
     safe_number = re.sub(r"[^\w.-]+", "_", str(printed_number))
-    return pdf_buffer, f"{file_prefix}_{safe_number}_{ticket_date}.pdf"
+    dates = f"{ticket_date}_to_{end_date}" if end_date and end_date != ticket_date else ticket_date
+    return pdf_buffer, f"{file_prefix}_{safe_number}_{dates}.pdf"

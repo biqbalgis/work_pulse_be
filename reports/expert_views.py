@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from django.db.models import Q, Sum
+from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
@@ -166,10 +167,11 @@ class Filters:
         the same project / client / employee (operator) filters. Approved-only: on approved tickets."""
         from organization_asset.models import AssetUsage
 
-        qs = AssetUsage.objects.filter(
+        # A line's day: its own (a multi-day ticket's line for one day), else the ticket's (first) day.
+        qs = AssetUsage.objects.annotate(line_day=Coalesce("work_date", "lem_report__lem_date")).filter(
             time_entry__isnull=True, lem_report__isnull=False, lem_report__is_deleted=False,
             lem_report__project__workspace_id=self.workspace_id,
-            lem_report__lem_date__gte=self.date_from, lem_report__lem_date__lte=self.date_to,
+            line_day__gte=self.date_from, line_day__lte=self.date_to,
         )
         if self.projects:
             qs = qs.filter(lem_report__project_id__in=self.projects)

@@ -42,6 +42,18 @@ LABOUR_ROWS = 14
 EQUIPMENT_ROWS = 4
 
 
+def _with_day(row, text):
+    """Multi-day tickets: put the row's day in front ("Dec 2 · Taylor Quinn"); this template has no activity
+    column. Rows without a day (one-day tickets, whole-ticket equipment) print as before."""
+    day = row.get("day") or ""
+    try:
+        _, month, dom = (int(part) for part in day.split("-"))
+    except ValueError:
+        return text
+    months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    return f"{months[month - 1]} {dom} · {text}"
+
+
 def _text(c, x, y, value, size=8, bold=False, align="left", color=INK):
     c.setFillColor(color)
     c.setFont("Helvetica-Bold" if bold else "Helvetica", size)
@@ -330,7 +342,7 @@ def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last
         _text(c, (col_x[0] + col_x[1]) / 2, base, row.get("rt", ""), size=8.5, align="center")
         _text(c, (col_x[1] + col_x[2]) / 2, base, row.get("ot", ""), size=8.5, align="center")
         _text(c, (col_x[2] + col_x[3]) / 2, base, row.get("dt", ""), size=8.5, align="center")
-        _draw_fitted(c, row.get("name", ""), col_x[3] + 3, col_x[4] - 3, base + 12, ROW_H - 1, 8.5, baseline=base,
+        _draw_fitted(c, _with_day(row, row.get("name", "")), col_x[3] + 3, col_x[4] - 3, base + 12, ROW_H - 1, 8.5, baseline=base,
                      shrink_to=7, leading=1.08)
         _text(c, col_x[5] - 3, base, row.get("rate", ""), size=8.5, align="right")
         _text(c, col_x[6] - 3, base, row.get("amount", ""), size=8.5, align="right")
@@ -358,6 +370,7 @@ def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last
         if row.get("rate"):
             detail = f"{detail} @ {row['rate']}".strip()
         label = f"{row.get('name', '')} ({detail})" if detail else row.get("name", "")
+        label = _with_day(row, label)
         _draw_fitted(c, label, rx1 + 3, rx_amount - 3, base + 12, ROW_H - 1, 7.5, baseline=base, shrink_to=6.5,
                      leading=1.08)
         _text(c, RIGHT - 3, base, row.get("amount", ""), size=8.5, align="right")

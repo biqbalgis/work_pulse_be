@@ -11,6 +11,7 @@ from .envision_views import (
     EnvisionFieldTicketEntriesView,
     EnvisionFieldTicketReviseView,
     EnvisionFieldTicketHistoryView,
+    EnvisionFieldTicketDetailView,
     EnvisionLEMStatusView,
     EnvisionLEMInvoiceView,
     EnvisionCostingLEMView,
@@ -32,6 +33,7 @@ urlpatterns = [
     path("lem/entries/",             EnvisionFieldTicketEntriesView.as_view(), name="envision-lem-entries"),
     path("lem/revise/",              EnvisionFieldTicketReviseView.as_view(), name="envision-lem-revise"),
     path("lem/history/",             EnvisionFieldTicketHistoryView.as_view(), name="envision-lem-history"),
+    path("lem/view/",                EnvisionFieldTicketDetailView.as_view(), name="envision-lem-view"),
     path("lem/void/",                EnvisionLEMVoidView.as_view(),    name="envision-lem-void"),
     path("payroll/",                 EnvisionTimesheetReportView.as_view(), name="envision-payroll"),
     # Documents kept with field tickets and invoices (S3): issued PDFs, verification documents, invoice files

@@ -19,6 +19,8 @@ class LEMReport(SoftDeleteModel):
     project    = models.ForeignKey("projects.Project", on_delete=models.SET_NULL, null=True, blank=True)
     task       = models.ForeignKey("tasks.Task", on_delete=models.SET_NULL, null=True, blank=True)
     lem_date   = models.DateField(null=True, blank=True)
+    # Multi-day tickets: the last day (lem_date is the first). Blank on a one-day ticket.
+    lem_end_date = models.DateField(null=True, blank=True)
     report_data = models.JSONField(default=dict)
     created_at  = models.DateTimeField(auto_now_add=True)
 
@@ -134,6 +136,11 @@ class LEMReport(SoftDeleteModel):
     def ticket_number(self):
         """The number people see in the app: the ticket date's year + display_number, e.g. "26-000123-R01"."""
         return self.ticket_number_for(self.revision)
+
+    @property
+    def last_day(self):
+        """The ticket's last day: lem_end_date on a multi-day ticket, else lem_date."""
+        return self.lem_end_date or self.lem_date
 
     def ticket_number_for(self, revision):
         day = self.lem_date or (timezone.localtime(self.created_at).date() if self.created_at else None)

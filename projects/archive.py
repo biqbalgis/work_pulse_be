@@ -36,6 +36,7 @@ def before_archive(queryset, prefix=""):
 
 def tickets_before_archive(queryset):
     """Field tickets minus any on an archived project dated after the day it was archived."""
+    # A multi-day ticket counts until its first day is past the archive date (all its days were logged before).
     return queryset.exclude(
         Q(project__archived_at__isnull=False) & Q(lem_date__gt=F("project__archived_at__date"))
     )

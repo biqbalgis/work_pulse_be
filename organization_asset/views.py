@@ -3,19 +3,20 @@ from rest_framework import viewsets, permissions, filters
 from rest_framework.exceptions import ValidationError
 from .models import OrganizationAsset
 from .serializers import OrganizationAssetSerializer
-from workspaces.models import WorkspaceMember
+from workspaces.models import Workspace, WorkspaceMember
 from user_permissions.drf import require
 
 # Every member reads rates (picked on time and field tickets); adding, changing and removing them needs the rate
-# permissions in their workspace.
+# permissions in their workspace. Rates belong to the workspace, not to a project: every project's field tickets
+# and timesheets pick from the same list (the old project link is kept on the model but no longer used).
 
 
 class OrganizationAssetViewSet(viewsets.ModelViewSet):
     serializer_class = OrganizationAssetSerializer
     permission_classes = [permissions.IsAuthenticated]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ['name', 'workspace__name', 'project__name', 'charge_type']
-    ordering_fields = ['name', 'workspace__name', 'project__name', 'charge_type', 'total_quantity', 'effective_rate']
+    search_fields = ['name', 'workspace__name', 'charge_type']
+    ordering_fields = ['name', 'workspace__name', 'charge_type', 'total_quantity', 'effective_rate']
 
     def paginate_queryset(self, queryset):
         if self.request.query_params.get('pagination') == 'false':
@@ -37,16 +38,17 @@ class OrganizationAssetViewSet(viewsets.ModelViewSet):
                 is_deleted=False,
             )
 
-        # Filter by project — used by field tickets and time entry
-        project_id = self.request.query_params.get("project")
-        if project_id:
-            qs = qs.filter(project_id=project_id)
+        # One workspace's list (the Rates page sends the one it shows). `?project=` from older pages is ignored:
+        # every project uses the workspace's whole list.
+        workspace_id = self.request.query_params.get("workspace")
+        if workspace_id:
+            qs = qs.filter(workspace_id=workspace_id)
 
         # "Rate" has no single backend column — hourly vs quantity charge types
         # store their rate in different fields — so annotate the effective one
         # to make the column sortable.
-        # project/workspace names are read for every asset by the serializer -> JOIN them in
-        qs = qs.select_related("project", "workspace").annotate(
+        # the workspace name is read for every asset by the serializer -> JOIN it in
+        qs = qs.select_related("workspace").annotate(
             effective_rate=Case(
                 When(charge_type='hourly', then=F('hourly_rate')),
                 When(charge_type='quantity', then=F('quantity_rate')),
@@ -57,30 +59,40 @@ class OrganizationAssetViewSet(viewsets.ModelViewSet):
 
         return qs.order_by("-created_at")
 
-    def perform_create(self, serializer):
+    def _create_workspace(self):
+        """The workspace a new rate goes in: the one the page sent (if the user may use it), else the user's own."""
         user = self.request.user
-        project = serializer.validated_data.get("project")
+        members = WorkspaceMember.objects.filter(user=user).select_related("workspace")
+        wanted = self.request.data.get("workspace") if hasattr(self.request, "data") else None
+        if wanted:
+            if user.is_superuser:
+                workspace = Workspace.objects.filter(pk=wanted).first()
+            else:
+                member = members.filter(workspace_id=wanted).first()
+                workspace = member.workspace if member else None
+            if workspace is None:
+                raise ValidationError({"workspace": "You are not part of this workspace."})
+            return workspace
+        member = members.filter(is_active=True).first() or members.first()
+        if not member:
+            raise ValidationError("You are not part of any workspace.")
+        return member.workspace
 
-        if project:
-            workspace = project.workspace
-        else:
-            wm = WorkspaceMember.objects.filter(user=user).first()
-            if not wm:
-                raise ValidationError("You are not part of any workspace.")
-            workspace = wm.workspace
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        if getattr(self, "action", None) == "create":
+            context["workspace"] = self._create_workspace()
+        return context
 
-        require(user, workspace.id, "rates.add", "You don't have permission to add rates.")
-        serializer.save(workspace=workspace)
+    def perform_create(self, serializer):
+        workspace = serializer.context["workspace"]
+        require(self.request.user, workspace.id, "rates.add", "You don't have permission to add rates.")
+        serializer.save(workspace=workspace, project=None)
 
     def perform_update(self, serializer):
         instance = self.get_object()
-        project = serializer.validated_data.get("project", instance.project)
-        workspace = project.workspace if project else instance.workspace
-        message = "You don't have permission to edit rates."
-        require(self.request.user, instance.workspace_id, "rates.edit", message)
-        if workspace.pk != instance.workspace_id:
-            require(self.request.user, workspace.pk, "rates.edit", message)
-        serializer.save(workspace=workspace)
+        require(self.request.user, instance.workspace_id, "rates.edit", "You don't have permission to edit rates.")
+        serializer.save()
 
     def perform_destroy(self, instance):
         require(self.request.user, instance.workspace_id, "rates.delete", "You don't have permission to delete rates.")

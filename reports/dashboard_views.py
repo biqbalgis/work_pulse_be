@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from django.db.models import Count, Max, Sum
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from rest_framework import permissions
 from rest_framework.exceptions import ValidationError
@@ -324,9 +325,10 @@ class DashboardAssetCostsView(APIView):
             bucket["assets"][usage.asset.name] += usage.cost or Decimal(0)
 
         # Equipment entered in field tickets' Equipment lists (on the ticket, not anyone's time).
-        ticket_qs = AssetUsage.objects.filter(
+        # A line's day: its own (a multi-day ticket's line for one day), else the ticket's (first) day.
+        ticket_qs = AssetUsage.objects.annotate(line_day=Coalesce("work_date", "lem_report__lem_date")).filter(
             time_entry__isnull=True, lem_report__isnull=False, lem_report__is_deleted=False,
-            lem_report__project__workspace_id__in=workspace_ids, lem_report__lem_date__range=[start, end],
+            lem_report__project__workspace_id__in=workspace_ids, line_day__range=[start, end],
             lem_report__project__billable=True,
         ).select_related("asset", "lem_report__project")
         if project_id:

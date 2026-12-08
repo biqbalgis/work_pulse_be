@@ -88,6 +88,8 @@ class AssetUsage(SoftDeleteModel):
     # The person's own labour billed as this rate (e.g. Teddy's hours as "Forman"): the time entry carries no labour
     # amount of its own, so the hours are billed once, under both the person and the rate.
     bills_labour = models.BooleanField(default=False)
+    # A line of a multi-day ticket's Equipment list for one day only; blank: the whole ticket.
+    work_date = models.DateField(null=True, blank=True)
     cost = models.DecimalField(max_digits=12, decimal_places=2, default=0)
 
     @property

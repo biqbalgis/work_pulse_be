@@ -32,6 +32,7 @@ from rest_framework.permissions import IsAuthenticated
 from approvals.models import TimeEntryApproval, TimeEntryApprovalItem
 from core.utils import request_cache
 from core.utils.envision_time import envision_day_bounds_utc, utc_to_envision_local
+from organization_asset.models import AssetUsage
 from projects.models import Project
 from tasks.models import Task
 from time_entries.field_ticket_views import (
@@ -47,6 +48,7 @@ from user_permissions.access import workspaces_with
 from .models import Invoice, LEMDocument, LEMReport, LEMRevision, LEMStatusEvent, format_display_number, split_year_prefix
 from .documents import document_json, save_upload, store_ticket_pdf, validate_upload
 from .numbering import NumberTaken, save_with_next_number, ticket_with_number
+from .ticket_dates import in_range, parse_day, range_label, ticket_range
 from .ticket_equipment import (
     TicketEquipmentSerializer, check_ticket_equipment, replace_ticket_equipment, ticket_equipment_json,
     ticket_equipment_of,
@@ -89,7 +91,9 @@ def _field_ticket_pdf(lem, report_data):
         data = boss_data_from_snapshot(report_data, lem.project)
     number = report_data.get("lem_number") or lem.display_number
     day = report_data.get("lem_date") or (str(lem.lem_date) if lem.lem_date else "")
-    return render_boss_ticket(template, number, day, data, as_typed=lem.number_as_typed)
+    # Multi-day tickets print their range ("Nov 24 – 28, 2026").
+    end = report_data.get("lem_end_date") or ""
+    return render_boss_ticket(template, number, day, data, as_typed=lem.number_as_typed, end_date=end or None)
 
 
 def _invalid_template_response(template):
@@ -489,10 +493,13 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
 
         # The body: the crew rows (a bare array, as before), or {"entries": [...], "equipment": [...]} with the
         # ticket's own Equipment list (reports.ticket_equipment).
+        # Several days: {"date_from": ..., "date_to": ...} in the body; each crew row is on its own day in that range.
         body = request.data
         equipment_data = []
+        date_from = date_to = None
         if isinstance(body, dict):
             equipment_data = body.get("equipment") or []
+            date_from, date_to = body.get("date_from"), body.get("date_to")
             body = body.get("entries") or []
         serializer = FieldTicketEntrySerializer(data=body, many=True)
         serializer.is_valid(raise_exception=True)
@@ -504,22 +511,29 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         if not validated:
             return Response({"error": "At least one entry is required."}, status=400)
 
-        # All rows must share the same project + task + date — one Field
-        # Ticket LEM PDF represents exactly one project/task/day.
+        # All rows must share the same project + task, and the same date on a one-day ticket (the default); on a
+        # multi-day ticket every row's date must be one of its days.
         first_row  = validated[0]
         project_id = first_row["project"]
         task_id    = first_row.get("task")
         entry_date = first_row["date"]
+        last_date = None
+        if date_from or date_to:
+            try:
+                entry_date, last_date = ticket_range(date_from or entry_date, date_to)
+            except ValueError as exc:
+                return Response({"error": str(exc), "date_to": [str(exc)]}, status=400)
 
         if not task_id:
             return Response({"error": "Each entry must include a task for a Field Ticket LEM."}, status=400)
 
-        for row in validated[1:]:
-            if row["project"] != project_id or row.get("task") != task_id or row["date"] != entry_date:
-                return Response(
-                    {"error": "All entries must share the same project, task, and date."},
-                    status=400,
-                )
+        for row in validated:
+            if row["project"] != project_id or row.get("task") != task_id:
+                return Response({"error": "All entries must share the same project and task."}, status=400)
+            if not in_range(row["date"], entry_date, last_date):
+                problem = (f"Every entry must be on one of the ticket's days ({range_label(entry_date, last_date)})."
+                           if last_date else "All entries must share the same project, task, and date.")
+                return Response({"error": problem}, status=400)
 
         try:
             project = Project.objects.select_related("client", "workspace").get(id=project_id)
@@ -536,7 +550,8 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
 
         # The Equipment list is checked before anything is saved.
         try:
-            checked_equipment = check_ticket_equipment(equipment_serializer.validated_data, project.workspace_id)
+            checked_equipment = check_ticket_equipment(equipment_serializer.validated_data, project.workspace_id,
+                                                       entry_date, last_date)
         except ValueError as exc:
             return Response({"error": str(exc), "equipment": [str(exc)]}, status=400)
 
@@ -591,6 +606,7 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
             project=project,
             task=task,
             lem_date=entry_date,
+            lem_end_date=last_date,
             report_data={},
         )
         try:
@@ -616,6 +632,7 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         pdf_data = {
             "lem_number":       ft_display_number,
             "lem_date":         date_str,
+            "lem_end_date":     last_date.isoformat() if last_date else "",
             "company_address":  address_lines,
             "project_name":     project.name,
             "task_name":        task.name,
@@ -635,7 +652,8 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         }
         pdf_data["boss_template"] = template
         pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=request.user,
-                                                  ticket_equipment=ticket_equipment_of(lem_report))
+                                                  ticket_equipment=ticket_equipment_of(lem_report),
+                                                  multi_day=bool(last_date))
 
         lem_report.report_data = pdf_data
         lem_report.template = template
@@ -722,6 +740,8 @@ class EnvisionFieldTicketListView(APIView):
             # Everything a row prints in one query: the status line names who approved / rejected it.
             .select_related("project", "project__workspace", "project__client", "requester", "status_changed_by")
             .annotate(effective_date=Coalesce("lem_date", TruncDate("created_at")))
+            # A multi-day ticket's last day (the same day on a one-day ticket).
+            .annotate(effective_end_date=Coalesce("lem_end_date", "lem_date", TruncDate("created_at")))
         )
 
         # Workspaces where this user may revise / void / invoice / upload to tickets (None = all, for superusers).
@@ -762,8 +782,9 @@ class EnvisionFieldTicketListView(APIView):
 
         date_from = request.GET.get("date_from")
         date_to = request.GET.get("date_to")
+        # Tickets with any day in the period: a multi-day ticket shows when any of its days is in it.
         if date_from:
-            qs = qs.filter(effective_date__gte=date_from)
+            qs = qs.filter(effective_end_date__gte=date_from)
         if date_to:
             qs = qs.filter(effective_date__lte=date_to)
 
@@ -845,6 +866,8 @@ class EnvisionFieldTicketListView(APIView):
             "client_name": lem.project.client.name if lem.project and lem.project.client else "",
             "non_billable": bool(lem.project and not lem.project.billable),
             "lem_date": str(lem.lem_date) if lem.lem_date else timezone.localtime(lem.created_at).date().isoformat(),
+            # Multi-day tickets: the last day; null on a one-day ticket.
+            "lem_end_date": str(lem.lem_end_date) if lem.lem_end_date else None,
             "created_at": lem.created_at,
             "created_by": lem.requester.get_full_name() if lem.requester else "-",
         }
@@ -1397,6 +1420,9 @@ class EnvisionFieldTicketEntriesView(APIView):
             "task": str(lem.task_id) if lem.task_id else None,
             "task_name": lem.task.name if lem.task_id else "",
             "date": str(lem.lem_date) if lem.lem_date else (rows[0]["date"] if rows else None),
+            # Multi-day tickets: the first and last day (date_to is null on a one-day ticket).
+            "date_from": str(lem.lem_date) if lem.lem_date else (rows[0]["date"] if rows else None),
+            "date_to": str(lem.lem_end_date) if lem.lem_end_date else None,
             "template": lem.template or (lem.report_data or {}).get("boss_template") or DEFAULT_TEMPLATE,
             "entries": rows,
         })
@@ -1446,11 +1472,22 @@ class EnvisionFieldTicketReviseView(APIView):
                 status=400,
             )
 
+        # The first day never changes (it sets the LEM number's year); the last day can (date_to: a later or earlier
+        # last day, or the first day / blank for one day). Left out: the ticket keeps the days it has.
+        first_day = lem.lem_date
+        last_day = lem.lem_end_date
+        if "date_to" in request.data and first_day:
+            try:
+                first_day, last_day = ticket_range(first_day, request.data.get("date_to"))
+            except ValueError as exc:
+                return Response({"error": str(exc), "date_to": [str(exc)]}, status=400)
         for row in rows:
             if row["project"] != lem.project_id or row.get("task") != lem.task_id:
                 return Response({"error": "A revision can't change the ticket's project or task."}, status=400)
-            if lem.lem_date and row["date"] != lem.lem_date:
-                return Response({"error": "A revision can't change the ticket's date."}, status=400)
+            if first_day and not in_range(row["date"], first_day, last_day):
+                problem = (f"Every entry must be on one of the ticket's days ({range_label(first_day, last_day)})."
+                           if last_day else "A revision can't change the ticket's date.")
+                return Response({"error": problem}, status=400)
         payload_ids = [row["id"] for row in rows if row.get("id")]
         if len(payload_ids) != len(set(payload_ids)):
             return Response({"error": "The same time entry appears more than once."}, status=400)
@@ -1462,19 +1499,20 @@ class EnvisionFieldTicketReviseView(APIView):
             if not equipment_serializer.is_valid():
                 return Response({"error": "Check the Equipment list.", "equipment": equipment_serializer.errors}, status=400)
             try:
-                checked_equipment = check_ticket_equipment(equipment_serializer.validated_data, lem.project.workspace_id)
+                checked_equipment = check_ticket_equipment(equipment_serializer.validated_data, lem.project.workspace_id,
+                                                           first_day, last_day)
             except ValueError as exc:
                 return Response({"error": str(exc), "equipment": [str(exc)]}, status=400)
 
         try:
             with transaction.atomic():
-                return self._revise(request, lem, rows, payload_ids, checked_equipment)
+                return self._revise(request, lem, rows, payload_ids, checked_equipment, last_day)
         except ValueError as exc:
             return Response({"error": str(exc)}, status=400)
         except _PdfFailed as exc:
             return Response({"error": f"PDF generation failed: {exc}"}, status=500)
 
-    def _revise(self, request, lem, rows, payload_ids, checked_equipment=None):
+    def _revise(self, request, lem, rows, payload_ids, checked_equipment=None, last_day=None):
         # Lock the ticket so two admins revising at once get R01 and R02, not two R01s.
         lem = (
             LEMReport.objects.select_for_update(of=("self",))
@@ -1501,8 +1539,15 @@ class EnvisionFieldTicketReviseView(APIView):
             )
             LEMRevision.objects.filter(pk=original.pk).update(created_at=lem.created_at)
 
+        lem.lem_end_date = last_day
         if checked_equipment is not None:
             replace_ticket_equipment(lem, checked_equipment)
+        elif not last_day:
+            # Now one day: the Equipment list is for the whole ticket.
+            AssetUsage.objects.filter(lem_report=lem, time_entry__isnull=True).update(work_date=None)
+        else:
+            # Days that are no longer on the ticket: those lines become whole-ticket lines.
+            AssetUsage.objects.filter(lem_report=lem, time_entry__isnull=True, work_date__gt=last_day).update(work_date=None)
 
         final_ids = []
         approvals = {}
@@ -1556,6 +1601,7 @@ class EnvisionFieldTicketReviseView(APIView):
         pdf_data = {
             "lem_number":       format_display_number(lem.lem_number, new_revision),
             "lem_date":         date_str,
+            "lem_end_date":     last_day.isoformat() if last_day else "",
             "company_address":  _address_to_lines(project.workspace.address or ""),
             "project_name":     project.name,
             "task_name":        task.name if task else "",
@@ -1577,7 +1623,8 @@ class EnvisionFieldTicketReviseView(APIView):
         template = request.data.get("template") or lem.template or previous.get("boss_template") or DEFAULT_TEMPLATE
         pdf_data["boss_template"] = template
         pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=lem.requester,
-                                                  ticket_equipment=ticket_equipment_of(lem))
+                                                  ticket_equipment=ticket_equipment_of(lem),
+                                                  multi_day=bool(last_day))
         try:
             pdf_buffer, filename = _field_ticket_pdf(lem, pdf_data)
         except Exception as exc:
@@ -1666,6 +1713,78 @@ class EnvisionFieldTicketHistoryView(APIView):
             **_lem_status_fields(lem),
             "versions": versions,
             "status_events": status_events,
+        })
+
+
+class EnvisionFieldTicketDetailView(APIView):
+    """
+    GET /api/reports/envision/lem/view/?lem_number=FTF-000012[&revision=N]
+
+    One field ticket as it was issued, to read on screen: its header (project, task, date, status, invoice) and
+    the labour / equipment lines and totals exactly as the PDF prints them (from the stored snapshot, never
+    recomputed). ?revision=N shows an earlier issued version. Same visibility as the download endpoint.
+    """
+
+    permission_classes = [IsAuthenticated, IsWorkspaceUser]
+
+    def get(self, request):
+        raw = (request.GET.get("lem_number") or "").strip()
+        if not raw:
+            return Response({"error": "lem_number query parameter is required"}, status=400)
+        lem = (
+            _lems_visible_to(request.user)
+            .select_related("project__workspace", "project__client", "task", "requester")
+            .filter(lem_number=raw)
+            .order_by("-id")
+            .first()
+        ) or _find_field_ticket_lem(raw, request.user)
+        if not lem or lem.lem_number.startswith("CT-"):
+            return Response({"error": "Field ticket not found."}, status=404)
+        if not _can_view_lem(request.user, lem):
+            return Response({"error": "You do not have permission to view this field ticket."}, status=403)
+
+        report_data = lem.report_data or {}
+        revision = lem.revision
+        requested = (request.GET.get("revision") or "").strip()
+        if requested:
+            try:
+                requested = int(requested)
+            except ValueError:
+                return Response({"error": "revision must be a number"}, status=400)
+            if requested != lem.revision:
+                snapshot = lem.revisions.filter(revision=requested).first()
+                if not snapshot:
+                    return Response({"error": f"Revision {requested} not found."}, status=404)
+                report_data = snapshot.report_data or {}
+                revision = requested
+
+        # Same lines and totals the PDF prints (tickets issued before the BOSS templates: converted snapshot).
+        ticket = report_data.get("boss")
+        if ticket is None:
+            ticket = boss_data_from_snapshot(report_data, lem.project)
+        template = report_data.get("boss_template") or lem.template or DEFAULT_TEMPLATE
+        if template not in dict(LEMReport.TEMPLATE_CHOICES):
+            template = DEFAULT_TEMPLATE
+        project = lem.project
+        return Response({
+            "lem_number": lem.lem_number,
+            "display_number": lem.ticket_number_for(revision),
+            "revision": revision,
+            "is_current": revision == lem.revision,
+            **_lem_status_fields(lem),
+            "lem_date": report_data.get("lem_date") or (str(lem.lem_date) if lem.lem_date else ""),
+            "lem_end_date": report_data.get("lem_end_date") or "",
+            "project_name": report_data.get("project_name") or (project.name if project else ""),
+            "task_name": report_data.get("task_name") or (lem.task.name if lem.task_id else ""),
+            "client_name": report_data.get("client") or (project.client.name if project and project.client else ""),
+            "job_number": report_data.get("job_number") or (project.job_code if project else "") or "",
+            "template": template,
+            "template_label": dict(LEMReport.TEMPLATE_CHOICES)[template],
+            "created_at": lem.created_at,
+            "created_by": (lem.requester.get_full_name() or lem.requester.email) if lem.requester else "-",
+            "invoice_number": lem.invoice_number,
+            "invoiced_on": lem.invoiced_on,
+            "ticket": ticket,
         })
 
 
