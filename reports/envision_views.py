@@ -20,8 +20,8 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
-from django.db.models import Count, Q, Sum
-from django.db.models.functions import Coalesce, TruncDate
+from django.db.models import Count, Exists, OuterRef, Q, Sum
+from django.db.models.functions import Coalesce, Lower, Trim, TruncDate
 from django.utils import timezone
 from django.http import FileResponse
 from rest_framework import serializers
@@ -32,7 +32,7 @@ from rest_framework.permissions import IsAuthenticated
 from approvals.models import TimeEntryApproval, TimeEntryApprovalItem
 from core.utils import request_cache
 from core.utils.envision_time import envision_day_bounds_utc, utc_to_envision_local
-from organization_asset.models import AssetUsage
+from organization_asset.models import AssetUsage, OrganizationAsset
 from projects.models import Project
 from tasks.models import Task
 from time_entries.field_ticket_views import (
@@ -682,6 +682,61 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         )
 
 
+def _id_list(params, key):
+    """`?key=a,b` (or `?key=a&key=b`) as a list of UUID strings; ValueError on a bad one."""
+    values = [part.strip() for value in params.getlist(key) for part in value.split(",") if part.strip()]
+    for value in values:
+        try:
+            uuid.UUID(value)
+        except ValueError:
+            raise ValueError(f"{key} must be ids (comma-separated)")
+    return values
+
+
+def _same_name_items(item_ids):
+    """The picked rates / equipment plus every item with the same name in the same workspace, retired copies
+    included: a filter finds tickets from before the rates merge, and old tickets whose item was merged away."""
+    picked = OrganizationAsset.all_objects.filter(id__in=item_ids).annotate(key=Lower(Trim("name")))
+    keys = {(row["workspace_id"], row["key"]) for row in picked.values("workspace_id", "key")}
+    if not keys:
+        return []
+    match = Q()
+    for workspace_id, key in keys:
+        match |= Q(workspace_id=workspace_id, key=key)
+    return list(OrganizationAsset.all_objects.annotate(key=Lower(Trim("name"))).filter(match).values_list("id", flat=True))
+
+
+def filter_tickets(qs, params):
+    """The Field Tickets list's client / project / employee / rate / equipment filters (all optional, combined
+    with AND; several ids in one filter match any of them)."""
+    client = params.get("client", "").strip()
+    project = params.get("project", "").strip()
+    for key, value in (("client", client), ("project", project)):
+        if value:
+            _id_list(params, key)
+    if client:
+        qs = qs.filter(project__client_id=client)
+    if project:
+        qs = qs.filter(project_id=project)
+
+    employees = _id_list(params, "employee")
+    if employees:
+        on_crew = LEMReport.time_entries.through.objects.filter(
+            lemreport_id=OuterRef("pk"), timeentry__user_id__in=employees)
+        operating = AssetUsage.objects.filter(lem_report_id=OuterRef("pk"), operator_id__in=employees)
+        qs = qs.filter(Q(Exists(on_crew)) | Q(Exists(operating)))
+
+    for key in ("rate", "equipment"):
+        picked = _id_list(params, key)
+        if not picked:
+            continue
+        items = _same_name_items(picked)
+        on_crew = AssetUsage.objects.filter(asset_id__in=items, time_entry__lem_reports=OuterRef("pk"))
+        on_ticket = AssetUsage.objects.filter(asset_id__in=items, lem_report_id=OuterRef("pk"))
+        qs = qs.filter(Q(Exists(on_crew)) | Q(Exists(on_ticket)))
+    return qs
+
+
 class EnvisionFieldTicketListView(APIView):
     """
     GET /api/reports/envision/lem/list/
@@ -709,6 +764,11 @@ class EnvisionFieldTicketListView(APIView):
         date_from   (str)   — YYYY-MM-DD, filters on the LEM date (created date if a ticket has none)
         date_to     (str)   — YYYY-MM-DD, filters on the LEM date (created date if a ticket has none)
         ordering    (str)   — "lem_date" | "-lem_date" | "created_at" | "-created_at" | "lem_number" | "-lem_number"
+        client      (uuid)  — tickets on that client's projects
+        project     (uuid)  — tickets on that project
+        employee    (uuids, comma-separated) — any of them on the crew, or operating a line of the Equipment list
+        rate        (uuids, comma-separated) — any of these rates on the ticket
+        equipment   (uuids, comma-separated) — any of this equipment on the ticket (crew card or Equipment list)
         page        (int)   — default 1
         page_size   (int)   — default 20, max 100
         workspace   (uuid)  — superuser only, narrows to one workspace
@@ -787,6 +847,11 @@ class EnvisionFieldTicketListView(APIView):
             qs = qs.filter(effective_end_date__gte=date_from)
         if date_to:
             qs = qs.filter(effective_date__lte=date_to)
+
+        try:
+            qs = filter_tickets(qs, request.GET)
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=400)
 
         # Counts per status for the status tabs: every other filter applies, the status filter itself doesn't.
         status_counts = {key: 0 for key in dict(LEMReport.STATUS_CHOICES)}
