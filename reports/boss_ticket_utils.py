@@ -13,7 +13,7 @@ from collections import OrderedDict
 from datetime import date as date_cls
 from decimal import ROUND_HALF_UP, Decimal
 
-from core.utils.pay_rules import DAILY_RT_HOURS, entry_day, entry_travel_amount, split_entries
+from core.utils.pay_rules import DAILY_RT_HOURS, entry_day, entry_rates, entry_travel_amount, split_entries
 from projects.role_utils import DEFAULT_JOB_TITLE_NAME
 from .cost_sheet_pdf_utils import generate_cost_sheet_pdf
 from .daily_ticket_pdf_utils import generate_daily_ticket_pdf
@@ -69,6 +69,7 @@ def _add_rate_usage(rates, usage, entry, split, day=None):
         # The rate typed on the ticket line, else the item's own.
         "rate": Decimal(usage.rt_rate if getattr(usage, "rt_rate", None) is not None
                         else (asset.hourly_rate if hourly else asset.quantity_rate) or 0),
+        "rates": {},
         "quantity": Decimal("0"),
         "rt": Decimal("0"),
         "ot": Decimal("0"),
@@ -81,6 +82,8 @@ def _add_rate_usage(rates, usage, entry, split, day=None):
         quantity = Decimal(entry.duration) / 60
     else:
         quantity = Decimal("0")
+    if not row["rates"]:
+        row["rates"] = _usage_rates(usage, row["rate"])
     row["quantity"] += quantity
     if hourly:
         for key, part in _usage_parts(usage, quantity, split).items():
@@ -97,6 +100,37 @@ def hours_summary(totals):
         parts.append(f"DT {_hours(totals['dt'])}")
     parts.append(f"Travel {_hours(totals.get('tt') or Decimal('0')) or '0'}")
     return "Hours: " + " · ".join(parts)
+
+
+RATE_PARTS = ("rt", "ot", "dt", "tt")
+RATE_LABELS = {"rt": "RT", "ot": "OT", "dt": "DT", "tt": "TT"}
+
+
+def rate_lines(parts, rates):
+    """[["RT", "$32.00", "8"], ["OT", "$56.00", "2"], ...]: each kind of hours above 0 that has a rate, with its rate
+    and hours. A rate with no hours of its kind doesn't print (nor does a kind with no rate)."""
+    return [[RATE_LABELS[part], _money(Decimal(rates[part])), _hours(parts[part])]
+            for part in RATE_PARTS if parts.get(part) and rates.get(part) is not None]
+
+
+def joined_rates(lines):
+    """"RT: $32.00 · OT: $56.00" (one line of text, for screens); "" without rates."""
+    return " · ".join(f"{label}: {rate}" for label, rate, _hours_ in lines)
+
+
+def _usage_rates(usage, rt_rate):
+    """An hourly item's rates by kind when its RT / OT / DT hours were typed (each part billed at its own rate);
+    {} otherwise (the item prints its one rate, as it was billed)."""
+    if usage.asset.charge_type != "hourly" or not getattr(usage, "has_split", False):
+        return {}
+    return {"rt": rt_rate, "ot": usage.rate_for("ot"), "dt": usage.rate_for("dt")}
+
+
+def _item_rate_lines(row):
+    """An equipment / rate row's rate lines: by kind when its hours were typed by kind, else none."""
+    if not row.get("rates"):
+        return []
+    return rate_lines(row, row["rates"])
 
 
 def _usage_parts(usage, quantity, split):
@@ -130,32 +164,24 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
     # showed. Other tickets or timesheet time that day never change what this ticket prints.
     splits = split_entries(entries, context=entries)
 
-    # ── Labour: one row per person + job title, RT/OT/DT by the pay rules ───
+    # ── Labour: one line per person, day, job title (or rate billed as) and rates ───
+    # RT / OT / DT by the pay rules, and the person's travel time (TT) on the same line at its own rate. People with
+    # different rates on the same day get separate lines, so the rates printed are true for every hour on the line.
     labour = OrderedDict()
-    travel = OrderedDict()  # travel time: one row per person, day and TT rate, apart from RT / OT
     for entry in entries:
         # The person's labour billed as a rate (e.g. Forman): one row with their name and the rate as classification.
         as_rate = next((u for u in entry.asset_usages.all() if getattr(u, "bills_labour", False)), None)
         day = day_of(entry)
-        travel_amount = entry_travel_amount(entry)
-        if getattr(entry, "tt_hours", None):
-            trip = travel.setdefault((day, entry.user_id, Decimal(entry.tt_rate or 0)), {
-                "day": day,
-                "name": entry.user.get_full_name() or entry.user.email,
-                "rate": Decimal(entry.tt_rate or 0),
-                "hours": Decimal("0"),
-                "amount": Decimal("0"),
-                "meals": False,
-                "hotel": False,
-            })
-            trip["hours"] += Decimal(entry.tt_hours)
-            trip["amount"] += travel_amount
-            if not entry.duration and as_rate is None:
-                # A travel-only day: no labour row; its meals / hotel go on the travel row.
-                trip["meals"] = trip["meals"] or entry.meals
-                trip["hotel"] = trip["hotel"] or entry.hotels
-                continue
-        key = (day, entry.user_id, ("rate", as_rate.asset_id) if as_rate else entry.job_title_id)
+        if as_rate is not None:
+            rates = {part: as_rate.rate_for(part) for part in ("rt", "ot", "dt")}
+        else:
+            own = entry_rates(entry)
+            rates = dict(zip(("rt", "ot", "dt"), own)) if own else {}
+        tt_hours = Decimal(getattr(entry, "tt_hours", None) or 0)
+        if tt_hours:
+            rates["tt"] = Decimal(entry.tt_rate or 0)
+        rate_key = tuple(rates.get(part) for part in RATE_PARTS)
+        key = (day, entry.user_id, ("rate", as_rate.asset_id) if as_rate else entry.job_title_id, rate_key)
         job_title = entry.job_title.name if entry.job_title and entry.job_title.name != DEFAULT_JOB_TITLE_NAME else ""
         row = labour.setdefault(key, {
             "day": day,
@@ -167,26 +193,24 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
             "rt": Decimal("0"),
             "ot": Decimal("0"),
             "dt": Decimal("0"),
-            "rate": None,
+            "tt": Decimal("0"),
+            "rates": rates,
             "amount": Decimal("0"),
             "meals": False,
             "hotel": False,
         })
         row["hours"] += Decimal(entry.duration) / 60
+        row["tt"] += tt_hours
         if as_rate is not None:
             quantity = Decimal(as_rate.quantity_used) if as_rate.quantity_used is not None else Decimal(entry.duration) / 60
             for part, value in _usage_parts(as_rate, quantity, splits[entry.id]).items():
                 row[part] += value
-            row["amount"] += Decimal(as_rate.cost or 0)
-            if row["rate"] is None:
-                row["rate"] = Decimal(as_rate.rt_rate if as_rate.rt_rate is not None else as_rate.asset.hourly_rate or 0)
+            # The rate line carries the labour amount; the entry's own cost is its travel time.
+            row["amount"] += Decimal(as_rate.cost or 0) + entry_travel_amount(entry)
         else:
             for part in ("rt", "ot", "dt"):
                 row[part] += getattr(splits[entry.id], part)
-            # The entry's cost includes its travel time, which prints on its own row.
-            row["amount"] += Decimal(entry.cost or 0) - travel_amount
-            if row["rate"] is None and entry.hourly_rate is not None:
-                row["rate"] = Decimal(entry.hourly_rate)
+            row["amount"] += Decimal(entry.cost or 0)  # labour + travel time
         row["meals"] = row["meals"] or entry.meals
         row["hotel"] = row["hotel"] or entry.hotels
 
@@ -194,43 +218,32 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
     labour_total = Decimal("0")
     for row in labour.values():
         labour_total += row["amount"]
+        lines = rate_lines(row, row["rates"])
+        worked = row["rt"] + row["ot"] + row["dt"]
+        classification = row["classification"]
+        if row["tt"]:
+            classification = f"{classification} + Travel" if classification and worked else "Travel"
         labour_rows.append(with_day({
             "name": row["name"],
-            "classification": row["classification"],
+            "classification": classification,
             "activity": activity(row["day"]),
             "uom": "Hour",
-            "rate": _money(row["rate"]) if row["rate"] is not None else "",
-            "hours": _hours(row["hours"]),
+            "rate": joined_rates(lines),
+            # Each kind of hours with its rate, one per line in the Price / Rate column ("RT: $32.00").
+            "rates": lines,
+            "hours": _hours(worked + row["tt"]),
             "rt": _hours(row["rt"]),
             "ot": _hours(row["ot"]),
             "dt": _hours(row["dt"]),
+            "tt": _hours(row["tt"]),
             "subsistence": ", ".join(label for label, on in (("Meals", row["meals"]), ("Hotel", row["hotel"])) if on),
             # No labour rate (the person is billed through their crew rates): no labour amount either.
-            "amount": _money(row["amount"]) if row["rate"] is not None else "",
+            "amount": _money(row["amount"]) if row["rates"] else "",
         }, row["day"]))
-
-    # Travel time: its own row per person (hours in the TT column, at the TT rate), never in RT / OT.
-    for trip in travel.values():
-        labour_total += trip["amount"]
-        labour_rows.append(with_day({
-            "name": f"Travel - {trip['name']}",
-            "classification": "Travel",
-            "activity": activity(trip["day"]),
-            "uom": "Hour",
-            "rate": _money(trip["rate"]),
-            "hours": _hours(trip["hours"]),
-            "rt": "",
-            "ot": "",
-            "dt": "",
-            "tt": _hours(trip["hours"]),
-            "subsistence": ", ".join(label for label, on in (("Meals", trip["meals"]), ("Hotel", trip["hotel"])) if on),
-            "amount": _money(trip["amount"]),
-        }, trip["day"]))
 
     # Hours on the ticket by kind, printed under the labour table: regular, overtime (and double time) and travel
     # kept apart, e.g. "Reg 80 · OT 0 · Travel 8". People's own hours only (not rate or equipment lines).
-    hour_totals = {part: sum((row[part] for row in labour.values()), Decimal("0")) for part in ("rt", "ot", "dt")}
-    hour_totals["tt"] = sum((trip["hours"] for trip in travel.values()), Decimal("0"))
+    hour_totals = {part: sum((row[part] for row in labour.values()), Decimal("0")) for part in RATE_PARTS}
 
     # ── Equipment: one row per asset ─────────────────────────────────────
     equipment = OrderedDict()
@@ -249,12 +262,14 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
             day = day_of(entry) if entry is not None else (getattr(usage, "work_date", None) if multi_day else None)
             rate = Decimal(usage.rt_rate if getattr(usage, "rt_rate", None) is not None
                            else (asset.hourly_rate if asset.charge_type == "hourly" else asset.quantity_rate) or 0)
-            # One row per item and rate: two tool trucks at the same rate add up; at different rates they print apart.
-            row = equipment.setdefault((day, asset.id, rate), {
+            part_rates = _usage_rates(usage, rate)
+            # One row per item and rates: two tool trucks at the same rates add up; at different rates they print apart.
+            row = equipment.setdefault((day, asset.id, rate, tuple(sorted(part_rates.items()))), {
                 "day": day,
                 "name": asset.name,
                 "hourly": asset.charge_type == "hourly",
                 "rate": rate,
+                "rates": part_rates,
                 "quantity": Decimal("0"),
                 "rt": Decimal("0"),
                 "ot": Decimal("0"),
@@ -282,11 +297,13 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
     equipment_total = Decimal("0")
     for row in equipment.values():
         equipment_total += row["amount"]
+        lines = _item_rate_lines(row)
         equipment_rows.append(with_day({
             "name": row["name"],
             "activity": activity(row["day"]),
             "uom": "Hour" if row["hourly"] else "Qty",
-            "rate": _money(row["rate"]) if row["rate"] else "",
+            "rate": joined_rates(lines) if lines else (_money(row["rate"]) if row["rate"] else ""),
+            "rates": lines,
             "quantity": _hours(row["quantity"]),
             # Hourly equipment: its regular / overtime / double-time hours (the PDF shows them after the total).
             "rt": _hours(row["rt"]) if row["hourly"] else "",
@@ -300,12 +317,14 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
     for row in rates.values():
         labour_total += row["amount"]
         quantity = _hours(row["quantity"])
+        lines = _item_rate_lines(row)
         labour_rows.append(with_day({
             "name": f"{row['name']} - {row['person']}" + ("" if row["hourly"] or not quantity else f" x{quantity}"),
             "classification": "Rate",
             "activity": activity(row["day"]),
             "uom": "Hour" if row["hourly"] else "Qty",
-            "rate": _money(row["rate"]) if row["rate"] else "",
+            "rate": joined_rates(lines) if lines else (_money(row["rate"]) if row["rate"] else ""),
+            "rates": lines,
             "hours": quantity,
             "rt": _hours(row["rt"]) if row["hourly"] else "",
             "ot": _hours(row["ot"]) if row["hourly"] else "",
@@ -347,6 +366,7 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
         # Non-billable project: hours only. Rates, amounts and totals stay blank; the templates say why.
         for row in labour_rows + equipment_rows:
             row["rate"] = ""
+            row["rates"] = []
             row["amount"] = ""
         data.update(labour_total="", equipment_total="", subtotal="", gst_rate="", gst="", total="")
     return data

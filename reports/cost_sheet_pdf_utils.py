@@ -8,6 +8,7 @@ A copy of the client cost-sheet form. Used two ways:
 """
 
 import io
+import math
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -55,12 +56,30 @@ MATERIAL_COLS = [
 SHADED = {"AMOUNT", "CVE CODE 4"}
 
 
+# A row's rates stack in its RATE cell ("RT: $32.00" / "OT: $56.00" / "TT: $44.00") with the matching hours beside
+# them in HOURS / DAYS; a row with more than one rate spans as many writing lines as they need.
+RATE_LINE_H = 7
+HOURS_KEYS = ("hours", "quantity")
+
+
+def row_slots(row):
+    """How many writing lines a labour / equipment row takes: one, or more for a stack of rates."""
+    count = len(row.get("rates") or [])
+    return 1 if count <= 1 else math.ceil((count * RATE_LINE_H + 3) / ROW_H)
+
+
 def _table(c, y_top, columns, rows, data_rows=(), header_h=16):
-    """Column-heading row plus `rows` writing rows, the first ones filled from `data_rows`.
-    Returns the y of the bottom edge."""
+    """Column-heading row plus `rows` writing rows, the first ones filled from `data_rows` (a row with several rates
+    spans several writing rows). Returns the y of the bottom edge."""
     x = LEFT
     body_top = y_top - header_h
     y_bottom = body_top - rows * ROW_H
+    spans = [row_slots(row) for row in data_rows]
+    inside = set()
+    slot = 0
+    for span in spans:
+        inside.update(range(slot + 1, slot + span))
+        slot += span
 
     for label, width, _, _ in columns:
         if label in SHADED:
@@ -80,18 +99,28 @@ def _table(c, y_top, columns, rows, data_rows=(), header_h=16):
     c.line(LEFT, body_top, RIGHT, body_top)
     c.setLineWidth(0.3)
     for i in range(1, rows):
-        c.line(LEFT, body_top - i * ROW_H, RIGHT, body_top - i * ROW_H)
+        if i not in inside:
+            c.line(LEFT, body_top - i * ROW_H, RIGHT, body_top - i * ROW_H)
     x = LEFT
     for _, width, _, _ in columns[:-1]:
         x += width
         c.line(x, y_top, x, y_bottom)
     c.setLineWidth(LINE_W)
 
-    for row_index, row in enumerate(data_rows):
-        row_top = body_top - row_index * ROW_H
+    slot = 0
+    for row, span in zip(data_rows, spans):
+        row_top = body_top - slot * ROW_H
+        slot += span
         x = LEFT
         for _, width, key, align in columns:
-            if key:
+            stacked = row.get("rates") and key in ("rate",) + HOURS_KEYS
+            if stacked:
+                # Each rate on its own line, its hours on the same line in HOURS / DAYS.
+                for j, (label, rate, hours) in enumerate(row["rates"]):
+                    line_base = row_top - 8.5 - j * RATE_LINE_H
+                    _draw_fitted(c, f"{label}: {rate}" if key == "rate" else hours, x + 2, x + width - 2,
+                                 line_base + 7, RATE_LINE_H, CELL_SIZE, baseline=line_base, shrink_to=4.8, align=align)
+            elif key:
                 _draw_fitted(c, row.get(key, ""), x + 2, x + width - 2, row_top - 0.25, ROW_H - 0.5, CELL_SIZE,
                              baseline=row_top - 8.5, shrink_to=5.5, align=align, leading=1.05)
             x += width
@@ -152,7 +181,7 @@ def generate_cost_sheet_pdf(ticket_number: str, ticket_date: str, filled: dict |
     c.setTitle(f"Daily Cost Sheet {ticket_number}")
     c.setAuthor(COMPANY_NAME)
 
-    pages = paginate(filled, LABOUR_ROWS, EQUIPMENT_ROWS)
+    pages = paginate(filled, LABOUR_ROWS, EQUIPMENT_ROWS, labour_slots=row_slots, equipment_slots=row_slots)
     for page_no, (labour, equipment) in enumerate(pages, start=1):
         _draw_page(c, ticket_number, ticket_date, filled or {}, labour, equipment, is_last=page_no == len(pages))
         draw_page_count(c, page_no, len(pages))

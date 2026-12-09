@@ -155,16 +155,59 @@ def _draw_lines(c, lines, x, y_top, line_h, size, bold=False, align="left", colo
         _text(c, x, baseline, line, size=size, bold=bold, align=align, color=color)
 
 
-def paginate(filled, labour_per_page, equipment_per_page):
-    """Split a filled ticket's labour / equipment rows into pages: [(labour_rows, equipment_rows), ...]."""
-    labour = (filled or {}).get("labour", [])
-    equipment = (filled or {}).get("equipment", [])
-    pages = max(1, math.ceil(len(labour) / labour_per_page), math.ceil(len(equipment) / equipment_per_page))
-    return [
-        (labour[i * labour_per_page:(i + 1) * labour_per_page],
-         equipment[i * equipment_per_page:(i + 1) * equipment_per_page])
-        for i in range(pages)
-    ]
+def paginate(filled, labour_per_page, equipment_per_page, labour_slots=None, equipment_slots=None):
+    """Split a filled ticket's labour / equipment rows into pages: [(labour_rows, equipment_rows), ...].
+    `*_per_page` count writing lines; a row with several rates takes more than one (labour_slots / equipment_slots
+    say how many; one each when not given)."""
+    labour = _pack((filled or {}).get("labour", []), labour_per_page, labour_slots)
+    equipment = _pack((filled or {}).get("equipment", []), equipment_per_page, equipment_slots)
+    pages = max(1, len(labour), len(equipment))
+    return [(labour[i] if i < len(labour) else [], equipment[i] if i < len(equipment) else []) for i in range(pages)]
+
+
+def _pack(rows, capacity, slots):
+    """Rows into pages of at most `capacity` writing lines, in order."""
+    pages, current, used = [], [], 0
+    for row in rows:
+        size = min(slots(row) if slots else 1, capacity)
+        if current and used + size > capacity:
+            pages.append(current)
+            current, used = [], 0
+        current.append(row)
+        used += size
+    if current:
+        pages.append(current)
+    return pages
+
+
+# A labour row's rates stack in its PRICE cell ("RT: $32.00" / "OT: $56.00" / "TT: $44.00"); a row with more than
+# one rate spans as many writing lines as they need.
+RATE_LINE_H = 8.5
+
+
+def labour_slots(row):
+    """How many writing lines a labour row takes: one, or more for a stack of rates."""
+    count = len(row.get("rates") or [])
+    return 1 if count <= 1 else math.ceil((count * RATE_LINE_H + 5) / ROW_H)
+
+
+def _span_grid(c, x1, x2, y_top, rows, column_widths, spans):
+    """Like _grid, but the first rows span `spans[i]` writing lines each (no ruling inside a row)."""
+    y_bottom = y_top - rows * ROW_H
+    c.rect(x1, y_bottom, x2 - x1, y_top - y_bottom)
+    inside = set()
+    slot = 0
+    for span in spans:
+        inside.update(range(slot + 1, slot + span))
+        slot += span
+    for i in range(1, rows):
+        if i not in inside:
+            c.line(x1, y_top - i * ROW_H, x2, y_top - i * ROW_H)
+    x = x1
+    for width in column_widths:
+        x += width
+        c.line(x, y_top, x, y_bottom)
+    return y_bottom
 
 
 def draw_page_count(c, page_no, page_count):
@@ -216,7 +259,7 @@ def generate_daily_ticket_pdf(ticket_number: str, ticket_date: str, filled: dict
     c.setTitle(f"Daily Ticket {ticket_number}")
     c.setAuthor("Bigstone Oilfield Services & Supplies Ltd.")
 
-    pages = paginate(filled, LABOUR_ROWS, EQUIPMENT_ROWS)
+    pages = paginate(filled, LABOUR_ROWS, EQUIPMENT_ROWS, labour_slots=labour_slots)
     for page_no, (labour, equipment) in enumerate(pages, start=1):
         _draw_page(c, ticket_number, ticket_date, filled or {}, labour, equipment, is_last=page_no == len(pages))
         draw_page_count(c, page_no, len(pages))
@@ -329,25 +372,36 @@ def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last
     table_top = desc_bottom - 8
     split = 312
     # RT 1x, OT 1.5x, DT 2x (double time: overtime on a stat holiday); TT travel time, at its own rate.
-    labour_cols = [("RT", 20), ("OT", 20), ("DT", 20), ("TT", 20), ("EMPLOYEE", 88), ("PRICE", 50),
+    labour_cols = [("RT", 20), ("OT", 20), ("DT", 20), ("TT", 20), ("EMPLOYEE", 80), ("PRICE", 58),
                    ("AMOUNT", split - LEFT - 218)]
     labour_body_top = _header_row(c, LEFT, split, table_top, labour_cols)
-    y = _grid(c, LEFT, split, labour_body_top, LABOUR_ROWS, [w for _, w in labour_cols[:-1]])
+    y = _span_grid(c, LEFT, split, labour_body_top, LABOUR_ROWS, [w for _, w in labour_cols[:-1]],
+                   [labour_slots(row) for row in labour])
     labour_amount_x = split - labour_cols[-1][1]
     labour_bottom = _total_row(c, LEFT, split, labour_amount_x, y, "TOTAL LABOUR")
 
     col_x = [LEFT]
     for _, width in labour_cols:
         col_x.append(col_x[-1] + width)
-    for i, row in enumerate(labour):
-        base = labour_body_top - i * ROW_H - 12
+    slot = 0
+    for row in labour:
+        base = labour_body_top - slot * ROW_H - 12
+        slot += labour_slots(row)
         _text(c, (col_x[0] + col_x[1]) / 2, base, row.get("rt", ""), size=8.5, align="center")
         _text(c, (col_x[1] + col_x[2]) / 2, base, row.get("ot", ""), size=8.5, align="center")
         _text(c, (col_x[2] + col_x[3]) / 2, base, row.get("dt", ""), size=8.5, align="center")
         _text(c, (col_x[3] + col_x[4]) / 2, base, row.get("tt", ""), size=8.5, align="center")
         _draw_fitted(c, _with_day(row, row.get("name", "")), col_x[4] + 3, col_x[5] - 3, base + 12, ROW_H - 1, 8.5, baseline=base,
                      shrink_to=7, leading=1.08)
-        _text(c, col_x[6] - 3, base, row.get("rate", ""), size=8.5, align="right")
+        if row.get("rates"):
+            # Every rate on its own line: "RT: $32.00", "OT: $56.00", "TT: $44.00".
+            for j, (label, rate, _hours) in enumerate(row["rates"]):
+                line_base = base - j * RATE_LINE_H
+                _draw_fitted(c, f"{label}: {rate}", col_x[5] + 2, col_x[6] - 3, line_base + 8, RATE_LINE_H, 7.5,
+                             baseline=line_base, shrink_to=5.5, align="right")
+        else:
+            _draw_fitted(c, row.get("rate", ""), col_x[5] + 2, col_x[6] - 3, base + 12, ROW_H - 1, 8.5,
+                         baseline=base, shrink_to=6, align="right")
         _text(c, col_x[7] - 3, base, row.get("amount", ""), size=8.5, align="right")
     if is_last and filled.get("labour_total"):
         _text(c, split - 3, labour_bottom + 5.5, filled["labour_total"], size=8.5, bold=True, align="right")
