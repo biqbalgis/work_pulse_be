@@ -15,7 +15,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
-from .daily_ticket_pdf_utils import INK, LOGO_PATH, NAVY, SUN, _draw_fitted, _text, draw_page_count, paginate
+from .daily_ticket_pdf_utils import INK, LOGO_PATH, NAVY, SUN, _draw_fitted, _text, draw_page_count, paginate_fitted
 
 COMPANY_NAME = "Bigstone Oilfield Services & Supplies Ltd."
 COMPANY_ADDRESS = ["#166a, Wabasca-Desmarais, Alberta", "T0G 2K0"]
@@ -57,29 +57,38 @@ SHADED = {"AMOUNT", "CVE CODE 4"}
 
 
 # A row's rates stack in its RATE cell ("RT: $32.00" / "OT: $56.00" / "TT: $44.00") with the matching hours beside
-# them in HOURS / DAYS; a row with more than one rate spans as many writing lines as they need.
+# them in HOURS / DAYS. Rows are as tall as they need; the labour rows squeeze evenly (11.5pt rows down to 9pt) to
+# stay on one page before they go on to a second.
 RATE_LINE_H = 7
 HOURS_KEYS = ("hours", "quantity")
+MIN_SCALE = 9 / ROW_H
+
+
+def rate_line_h(scale):
+    return max(6.8, RATE_LINE_H * scale)
+
+
+def row_height(row, scale=1.0):
+    """Points a labour / equipment row takes: one writing line, or what its stacked rates need."""
+    count = len(row.get("rates") or [])
+    height = ROW_H * scale
+    if count > 1:
+        height = max(height, count * rate_line_h(scale) + 3 * scale)
+    return height
 
 
 def row_slots(row):
-    """How many writing lines a labour / equipment row takes: one, or more for a stack of rates."""
-    count = len(row.get("rates") or [])
-    return 1 if count <= 1 else math.ceil((count * RATE_LINE_H + 3) / ROW_H)
+    """Writing lines (11.5pt) a row takes at full size, rounded up."""
+    return math.ceil(row_height(row) / ROW_H - 0.01)
 
 
-def _table(c, y_top, columns, rows, data_rows=(), header_h=16):
-    """Column-heading row plus `rows` writing rows, the first ones filled from `data_rows` (a row with several rates
-    spans several writing rows). Returns the y of the bottom edge."""
+def _table(c, y_top, columns, rows, data_rows=(), header_h=16, scale=1.0):
+    """Column-heading row plus a writing area `rows` lines tall, filled from `data_rows` (each as tall as it needs
+    at `scale`), then empty writing lines. Returns the y of the bottom edge."""
     x = LEFT
     body_top = y_top - header_h
     y_bottom = body_top - rows * ROW_H
-    spans = [row_slots(row) for row in data_rows]
-    inside = set()
-    slot = 0
-    for span in spans:
-        inside.update(range(slot + 1, slot + span))
-        slot += span
+    heights = [row_height(row, scale) for row in data_rows]
 
     for label, width, _, _ in columns:
         if label in SHADED:
@@ -98,32 +107,39 @@ def _table(c, y_top, columns, rows, data_rows=(), header_h=16):
     c.rect(LEFT, y_bottom, WIDTH, y_top - y_bottom)
     c.line(LEFT, body_top, RIGHT, body_top)
     c.setLineWidth(0.3)
-    for i in range(1, rows):
-        if i not in inside:
-            c.line(LEFT, body_top - i * ROW_H, RIGHT, body_top - i * ROW_H)
+    y = body_top
+    for height in heights:
+        y -= height
+        if y > y_bottom + 0.5:
+            c.line(LEFT, y, RIGHT, y)
+    blank_h = ROW_H * scale
+    while y - blank_h > y_bottom + blank_h * 0.5:
+        y -= blank_h
+        c.line(LEFT, y, RIGHT, y)
     x = LEFT
     for _, width, _, _ in columns[:-1]:
         x += width
         c.line(x, y_top, x, y_bottom)
     c.setLineWidth(LINE_W)
 
-    slot = 0
-    for row, span in zip(data_rows, spans):
-        row_top = body_top - slot * ROW_H
-        slot += span
+    row_top = body_top
+    line_h = rate_line_h(scale)
+    for row, height in zip(data_rows, heights):
+        base = row_top - ROW_H * scale / 2 - 2.75
         x = LEFT
         for _, width, key, align in columns:
             stacked = row.get("rates") and key in ("rate",) + HOURS_KEYS
             if stacked:
                 # Each rate on its own line, its hours on the same line in HOURS / DAYS.
                 for j, (label, rate, hours) in enumerate(row["rates"]):
-                    line_base = row_top - 8.5 - j * RATE_LINE_H
+                    line_base = base - j * line_h
                     _draw_fitted(c, f"{label}: {rate}" if key == "rate" else hours, x + 2, x + width - 2,
-                                 line_base + 7, RATE_LINE_H, CELL_SIZE, baseline=line_base, shrink_to=4.8, align=align)
+                                 line_base + line_h, line_h, CELL_SIZE, baseline=line_base, shrink_to=4.8, align=align)
             elif key:
-                _draw_fitted(c, row.get(key, ""), x + 2, x + width - 2, row_top - 0.25, ROW_H - 0.5, CELL_SIZE,
-                             baseline=row_top - 8.5, shrink_to=5.5, align=align, leading=1.05)
+                _draw_fitted(c, row.get(key, ""), x + 2, x + width - 2, row_top - 0.25, height - 0.5, CELL_SIZE,
+                             baseline=base, shrink_to=5.5, align=align, leading=1.05)
             x += width
+        row_top -= height
     return y_bottom
 
 
@@ -181,9 +197,11 @@ def generate_cost_sheet_pdf(ticket_number: str, ticket_date: str, filled: dict |
     c.setTitle(f"Daily Cost Sheet {ticket_number}")
     c.setAuthor(COMPANY_NAME)
 
-    pages = paginate(filled, LABOUR_ROWS, EQUIPMENT_ROWS, labour_slots=row_slots, equipment_slots=row_slots)
-    for page_no, (labour, equipment) in enumerate(pages, start=1):
-        _draw_page(c, ticket_number, ticket_date, filled or {}, labour, equipment, is_last=page_no == len(pages))
+    pages = paginate_fitted(filled, LABOUR_ROWS * ROW_H, row_height, MIN_SCALE, EQUIPMENT_ROWS,
+                            equipment_slots=row_slots)
+    for page_no, (labour, equipment, scale) in enumerate(pages, start=1):
+        _draw_page(c, ticket_number, ticket_date, filled or {}, labour, equipment, is_last=page_no == len(pages),
+                   scale=scale)
         draw_page_count(c, page_no, len(pages))
         c.showPage()
 
@@ -192,7 +210,7 @@ def generate_cost_sheet_pdf(ticket_number: str, ticket_date: str, filled: dict |
     return buffer
 
 
-def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last):
+def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last, scale=1.0):
     c.setStrokeColor(INK)
     c.setLineWidth(LINE_W)
 
@@ -234,7 +252,7 @@ def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last
     )
 
     # ── Labour / equipment / materials ───────────────────────────────────
-    y = _table(c, y - 6, LABOUR_COLS, LABOUR_ROWS, labour)
+    y = _table(c, y - 6, LABOUR_COLS, LABOUR_ROWS, labour, scale=scale)
     y = _subtotal(c, y, LABOUR_COLS, "EMPLOYEE SUBTOTAL:", filled.get("labour_total", "") if is_last else "")
     if is_last and filled.get("hours_summary"):
         # Hours by kind, on the subtotal line's empty left side: "Hours: Reg 80 · OT 0 · Travel 8".
