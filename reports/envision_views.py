@@ -47,7 +47,7 @@ from workspaces.permissions import IsWorkspaceUser
 from user_permissions.access import workspaces_with
 from .models import Invoice, LEMDocument, LEMReport, LEMRevision, LEMStatusEvent, format_display_number, split_year_prefix
 from .documents import document_json, save_upload, store_ticket_pdf, validate_upload
-from .numbering import NumberTaken, save_with_next_number, ticket_with_number
+from .numbering import NumberTaken, lock_workspace, save_with_next_number, ticket_with_number
 from .ticket_dates import in_range, parse_day, range_label, ticket_range
 from .ticket_equipment import (
     TicketEquipmentSerializer, check_ticket_equipment, replace_ticket_equipment, ticket_equipment_json,
@@ -101,6 +101,56 @@ def _invalid_template_response(template):
     if template and template not in BOSS_TEMPLATES:
         return Response({"error": f"Unknown template '{template}'."}, status=400)
     return None
+
+
+def _ticket_employee(raw, workspace_id):
+    """(user id, name) of the person picked on the form to print in the ticket's EMPLOYEE box, or ("", "") when no
+    one was picked (the box stays blank). Raises ValueError when the id isn't an active member of the workspace."""
+    text = str(raw or "").strip()
+    if not text:
+        return "", ""
+    try:
+        user_id = uuid.UUID(text)
+    except ValueError:
+        raise ValueError("Pick the employee from the list.") from None
+    member = (WorkspaceMember.objects.filter(workspace_id=workspace_id, user_id=user_id, is_active=True)
+              .select_related("user").first())
+    if member is None:
+        raise ValueError("The employee isn't a member of this organization.")
+    return str(member.user_id), member.user.get_full_name() or member.user.email
+
+
+def _employee_of(report_data):
+    """(user id, name) of the EMPLOYEE a ticket was issued with; ("", "") for none (and tickets from before it)."""
+    report_data = report_data or {}
+    return report_data.get("employee_id") or "", (report_data.get("boss") or {}).get("employee") or ""
+
+
+# The client's ticket approver, kept as {"code": ...} (the approver's name comes at a later stage).
+APPROVER_CODE_MAX_LENGTH = 60
+NO_APPROVER = {"code": ""}
+
+
+def _project_approver(project):
+    """The approver a new ticket on this project starts with."""
+    return {"code": project.approver_code or ""}
+
+
+def _approver_from(data, default):
+    """A ticket's approver {"code"}: approver_code from the request when it is sent (blank clears it), else `default`.
+    Raises ValueError when it is too long."""
+    if "approver_code" not in data:
+        return {"code": (default or {}).get("code") or ""}
+    code = str(data.get("approver_code") or "").strip()
+    if len(code) > APPROVER_CODE_MAX_LENGTH:
+        raise ValueError(f"The approver code can be at most {APPROVER_CODE_MAX_LENGTH} characters.")
+    return {"code": code}
+
+
+def _set_approver(pdf_data, approver):
+    """Store the ticket's approver: as entered (to reopen the form) and as printed."""
+    pdf_data["approver"] = approver
+    pdf_data["boss"]["approver"] = approver["code"]
 
 
 def _build_field_ticket_labour_and_equipment(entries):
@@ -382,7 +432,7 @@ LEM_NUMBER_MAX_LENGTH = 30
 LEM_NUMBER_BAD_CHARACTERS = re.compile(r'[\\/?#%"<>\x00-\x1f]')
 
 
-def _typed_lem_number(raw, workspace, ticket_date, prefix):
+def _typed_lem_number(raw, workspace, ticket_date, prefix, own=None):
     """The stored lem_number ("FTF-EA-456") for a LEM number the user typed ("EA-456"), or (None, error). Any format
     is fine; it only has to be new: no field ticket in the workspace may show it already, voided ones included,
     since numbers are never reused. (ticket_date is kept for older callers.)"""
@@ -394,7 +444,7 @@ def _typed_lem_number(raw, workspace, ticket_date, prefix):
     if LEM_NUMBER_BAD_CHARACTERS.search(text):
         return None, 'The LEM number can\'t contain / \\ ? # % " < or >.'
     taken = ticket_with_number(workspace, text)
-    if taken:
+    if taken and (own is None or taken.pk != own.pk):  # renaming a ticket: its own (old) numbers are fine
         return None, taken_message(text, taken)
     return f"{prefix}{text}", None
 
@@ -428,14 +478,22 @@ class EnvisionLEMNumberCheckView(APIView):
             ticket_date = datetime.strptime(request.query_params.get("date") or "", "%Y-%m-%d").date()
         except ValueError:
             return Response({"error": "date must be YYYY-MM-DD."}, status=400)
-        project_id = request.query_params.get("project")
-        project = (Project.objects.select_related("workspace").filter(id=project_id).first()
-                   if _looks_like_uuid(project_id) else None)
-        if project is None:
-            return Response({"error": "Choose a project."}, status=400)
-        if not has_perm(request.user, project.workspace_id, "field_tickets.add"):
-            return Response({"error": "You don't have permission to add field tickets."}, status=403)
-        _number, problem = _typed_lem_number(raw, project.workspace, ticket_date, "FTF-")
+        # Revising a ticket (?ticket=<its lem_number>): the new number may be the ticket's own.
+        own = None
+        if request.query_params.get("ticket"):
+            own = _find_field_ticket_lem(request.query_params.get("ticket"), request.user)
+            if own is None or not _can_revise_lem(request.user, own):
+                return Response({"error": "You don't have permission to revise this field ticket."}, status=403)
+            project = own.project
+        else:
+            project_id = request.query_params.get("project")
+            project = (Project.objects.select_related("workspace").filter(id=project_id).first()
+                       if _looks_like_uuid(project_id) else None)
+            if project is None:
+                return Response({"error": "Choose a project."}, status=400)
+            if not has_perm(request.user, project.workspace_id, "field_tickets.add"):
+                return Response({"error": "You don't have permission to add field tickets."}, status=403)
+        _number, problem = _typed_lem_number(raw, project.workspace, ticket_date, "FTF-", own=own)
         return Response({"available": not problem, **({"error": problem} if problem else {})})
 
 
@@ -497,8 +555,13 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         body = request.data
         equipment_data = []
         date_from = date_to = None
+        employee_raw = None
+        approver_data = {}
         if isinstance(body, dict):
+            approver_data = body  # approver_code (optional; left out = the project's)
             equipment_data = body.get("equipment") or []
+            # Who prints in the EMPLOYEE box (optional).
+            employee_raw = body.get("employee")
             date_from, date_to = body.get("date_from"), body.get("date_to")
             body = body.get("entries") or []
         serializer = FieldTicketEntrySerializer(data=body, many=True)
@@ -547,6 +610,16 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
             task = Task.objects.get(id=task_id, project=project)
         except Task.DoesNotExist:
             return Response({"error": "Task not found for this project"}, status=404)
+
+        # Who prints in the EMPLOYEE box, checked before anything is saved too.
+        try:
+            employee_id, employee_name = _ticket_employee(employee_raw, project.workspace_id)
+        except ValueError as exc:
+            return Response({"error": str(exc), "employee": [str(exc)]}, status=400)
+        try:
+            approver = _approver_from(approver_data, _project_approver(project))
+        except ValueError as exc:
+            return Response({"error": str(exc), "approver": [str(exc)]}, status=400)
 
         # The Equipment list is checked before anything is saved.
         try:
@@ -654,6 +727,9 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=request.user,
                                                   ticket_equipment=ticket_equipment_of(lem_report),
                                                   multi_day=bool(last_date))
+        pdf_data["employee_id"] = employee_id
+        pdf_data["boss"]["employee"] = employee_name
+        _set_approver(pdf_data, approver)
 
         lem_report.report_data = pdf_data
         lem_report.template = template
@@ -828,17 +904,23 @@ class EnvisionFieldTicketListView(APIView):
             else:
                 qs = qs.filter(requester=user)
 
-        search, search_year = split_year_prefix(request.GET.get("search", ""))
-        if search_year is not None:
-            # "26-000123": that number on a ticket dated in 2026
-            qs = qs.filter(effective_date__year=2000 + search_year)
+        raw_search = (request.GET.get("search") or "").strip()
+        search, search_year = split_year_prefix(raw_search)
         if search:
             revision_match = re.match(r"^(.+?)-r(\d+)$", search, re.IGNORECASE)
             if revision_match:
-                # "000012-R01": the number plus that revision
-                qs = qs.filter(lem_number__icontains=revision_match.group(1), revision=int(revision_match.group(2)))
+                # "000012-R01": the number plus that printed revision
+                printed = int(revision_match.group(2))
+                match = Q(lem_number__icontains=revision_match.group(1)) & (
+                    Q(printed_revision=printed) | Q(printed_revision__isnull=True, revision=printed))
             else:
-                qs = qs.filter(Q(lem_number__icontains=search) | Q(project__name__icontains=search))
+                match = Q(lem_number__icontains=search) | Q(project__name__icontains=search)
+            if search_year is not None:
+                # "26-000123": that number on a ticket dated in 2026
+                match &= Q(effective_date__year=2000 + search_year)
+            # Numbers the ticket was issued with before (it was renamed, or an earlier revision's number).
+            match |= Q(pk__in=LEMRevision.objects.filter(ticket_number__icontains=raw_search).values("lem_id"))
+            qs = qs.filter(match)
 
         date_from = request.GET.get("date_from")
         date_to = request.GET.get("date_to")
@@ -1280,8 +1362,17 @@ def _typed_ticket(lems, text):
 def _find_field_ticket_lem(raw, user):
     """A typed LEM number exactly as typed; FT-/FTF- numbers exactly as given; bare digits default to the FTF-
     series (same rule as the void endpoint); CT-/LEM- numbers are never revisable and never match. Only `user`'s
-    workspaces are searched."""
+    workspaces are searched. A number the ticket had before it was renamed still finds it (old links)."""
     lems = _lems_visible_to(user).select_related("project__workspace", "requester")
+    found = _find_current_number(lems, raw)
+    text = (raw or "").strip()
+    if found is None and text:
+        old = LEMRevision.objects.filter(Q(lem_number=text) | Q(ticket_number__iexact=text)).values("lem_id")
+        found = lems.filter(pk__in=old).order_by("-pk").first()
+    return found
+
+
+def _find_current_number(lems, raw):
     typed = _typed_ticket(lems, raw)
     if typed:
         return typed
@@ -1448,6 +1539,9 @@ class EnvisionFieldTicketEntriesView(APIView):
                 "ot_hours": str(e.ot_hours) if e.ot_hours is not None else None,
                 "rt_rate": str(e.rt_rate) if e.rt_rate is not None else None,
                 "ot_rate": str(e.ot_rate) if e.ot_rate is not None else None,
+                # Travel time and its rate (null: none).
+                "tt_hours": str(e.tt_hours) if e.tt_hours is not None else None,
+                "tt_rate": str(e.tt_rate) if e.tt_rate is not None else None,
                 "hourly_rate": str(e.hourly_rate) if e.hourly_rate is not None else None,
                 "billable": bool(e.billable),
                 "meals": bool(e.meals),
@@ -1478,6 +1572,9 @@ class EnvisionFieldTicketEntriesView(APIView):
             "lem_number": lem.lem_number,
             "display_number": lem.ticket_number,
             "revision": lem.revision,
+            # The number without its suffix (editable when revising) and the printed revision ("R01" = 1).
+            "number": lem.bare_number,
+            "printed_revision": lem.current_printed_revision,
             # The ticket's own Equipment list (not on anyone's time).
             "equipment": ticket_equipment_json(lem),
             "project": str(lem.project_id),
@@ -1489,6 +1586,11 @@ class EnvisionFieldTicketEntriesView(APIView):
             "date_from": str(lem.lem_date) if lem.lem_date else (rows[0]["date"] if rows else None),
             "date_to": str(lem.lem_end_date) if lem.lem_end_date else None,
             "template": lem.template or (lem.report_data or {}).get("boss_template") or DEFAULT_TEMPLATE,
+            # Who prints in the EMPLOYEE box (null: blank).
+            "employee": _employee_of(lem.report_data)[0] or None,
+            "employee_name": _employee_of(lem.report_data)[1],
+            # The ticket's approver as entered; null for a ticket from before approvers (the form uses the project's).
+            "approver": (lem.report_data or {}).get("approver"),
             "entries": rows,
         })
 
@@ -1569,15 +1671,47 @@ class EnvisionFieldTicketReviseView(APIView):
             except ValueError as exc:
                 return Response({"error": str(exc), "equipment": [str(exc)]}, status=400)
 
+        # The EMPLOYEE box: sent = the new choice (blank clears it); left out = kept as issued. The person already on
+        # the ticket is kept even if they have since left the organization.
+        employee = _employee_of(lem.report_data)
+        if "employee" in request.data:
+            raw = str(request.data.get("employee") or "").strip()
+            if raw != employee[0]:
+                try:
+                    employee = _ticket_employee(raw, lem.project.workspace_id)
+                except ValueError as exc:
+                    return Response({"error": str(exc), "employee": [str(exc)]}, status=400)
+
+        # The approver: sent = the new values; left out = kept as issued.
+        try:
+            approver = _approver_from(request.data, (lem.report_data or {}).get("approver") or NO_APPROVER)
+        except ValueError as exc:
+            return Response({"error": str(exc), "approver": [str(exc)]}, status=400)
+
+        # "Counts as a revision": the printed suffix goes up by one (R01, R02...); otherwise the number prints as it
+        # was. The form always sends it (unchecked to start); other callers that leave it out get a new revision.
+        count_as_revision = _flag(request.data.get("count_as_revision", True))
+        # A new LEM number (blank or the same: unchanged). Same rules as on a new ticket; the ticket's own old
+        # numbers are fine.
+        new_number = None
+        typed = str(request.data.get("new_lem_number") or "").strip()
+        if typed and typed != lem.bare_number:
+            new_number, problem = _typed_lem_number(typed, lem.project.workspace, lem.lem_date, _series_prefix(lem),
+                                                    own=lem)
+            if problem:
+                return Response({"error": problem, "lem_number": [problem]}, status=400)
+
         try:
             with transaction.atomic():
-                return self._revise(request, lem, rows, payload_ids, checked_equipment, last_day)
+                return self._revise(request, lem, rows, payload_ids, checked_equipment, last_day, employee, approver,
+                                    count_as_revision, new_number)
         except ValueError as exc:
             return Response({"error": str(exc)}, status=400)
         except _PdfFailed as exc:
             return Response({"error": f"PDF generation failed: {exc}"}, status=500)
 
-    def _revise(self, request, lem, rows, payload_ids, checked_equipment=None, last_day=None):
+    def _revise(self, request, lem, rows, payload_ids, checked_equipment=None, last_day=None, employee=("", ""),
+                approver=NO_APPROVER, count_as_revision=True, new_number=None):
         # Lock the ticket so two admins revising at once get R01 and R02, not two R01s.
         lem = (
             LEMReport.objects.select_for_update(of=("self",))
@@ -1601,8 +1735,26 @@ class EnvisionFieldTicketReviseView(APIView):
             original = LEMRevision.objects.create(
                 lem=lem, revision=lem.revision, report_data=lem.report_data,
                 time_entry_ids=[str(i) for i in existing], created_by=lem.requester,
+                ticket_number=lem.ticket_number, lem_number=lem.lem_number,
             )
             LEMRevision.objects.filter(pk=original.pk).update(created_at=lem.created_at)
+        # Versions saved before the issued number was kept get it now, before the number or suffix can change.
+        for snapshot in lem.revisions.filter(ticket_number=""):
+            snapshot.ticket_number = lem.ticket_number_for(snapshot.revision)
+            snapshot.lem_number = lem.lem_number
+            snapshot.save(update_fields=["ticket_number", "lem_number"])
+        lem._issued_numbers_cache = None
+
+        # A new number: checked again with the workspace's numbers locked, so no other ticket takes it meanwhile.
+        old_number = lem.bare_number
+        if new_number:
+            lock_workspace(lem.project.workspace)
+            taken = ticket_with_number(lem.project.workspace, new_number[len(_series_prefix(lem)):])
+            if taken is not None and taken.pk != lem.pk:
+                raise ValueError(taken_message(new_number[len(_series_prefix(lem)):], taken))
+            lem.lem_number = new_number
+            lem.number_as_typed = True
+        new_printed = lem.current_printed_revision + (1 if count_as_revision else 0)
 
         lem.lem_end_date = last_day
         if checked_equipment is not None:
@@ -1664,7 +1816,7 @@ class EnvisionFieldTicketReviseView(APIView):
         labour_rows, equipment_rows, total_cost = _build_field_ticket_labour_and_equipment(entries)
 
         pdf_data = {
-            "lem_number":       format_display_number(lem.lem_number, new_revision),
+            "lem_number":       format_display_number(lem.lem_number, new_printed),
             "lem_date":         date_str,
             "lem_end_date":     last_day.isoformat() if last_day else "",
             "company_address":  _address_to_lines(project.workspace.address or ""),
@@ -1690,6 +1842,9 @@ class EnvisionFieldTicketReviseView(APIView):
         pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=lem.requester,
                                                   ticket_equipment=ticket_equipment_of(lem),
                                                   multi_day=bool(last_day))
+        pdf_data["employee_id"] = employee[0]
+        pdf_data["boss"]["employee"] = employee[1]
+        _set_approver(pdf_data, approver)
         try:
             pdf_buffer, filename = _field_ticket_pdf(lem, pdf_data)
         except Exception as exc:
@@ -1697,15 +1852,22 @@ class EnvisionFieldTicketReviseView(APIView):
 
         lem.report_data = pdf_data
         lem.revision = new_revision
+        lem.printed_revision = new_printed
         lem.template = template
         lem.save()
         lem.time_entries.set(entries)
         LEMRevision.objects.create(
             lem=lem, revision=new_revision, report_data=pdf_data,
             time_entry_ids=[str(e.id) for e in entries], created_by=request.user,
+            ticket_number=lem.ticket_number, lem_number=lem.lem_number,
         )
+        lem._issued_numbers_cache = None
         # A revision is a resubmission: it goes back to the consultant / contractor as pending.
-        lem.set_status(LEMReport.STATUS_PENDING, request.user, f"Resubmitted as revision R{new_revision:02d}")
+        note = (f"Resubmitted as revision R{new_printed:02d}" if count_as_revision
+                else "Resubmitted with corrections (not counted as a revision)")
+        if lem.bare_number != old_number:
+            note += f". Number changed from {old_number} to {lem.bare_number}"
+        lem.set_status(LEMReport.STATUS_PENDING, request.user, note)
         notify_ticket(lem, request.user, Notification.TICKET_UPDATED)
 
         # Keep this revision's PDF as issued (S3), next to the earlier ones.
@@ -1724,6 +1886,18 @@ class EnvisionFieldTicketReviseView(APIView):
 
 class _PdfFailed(Exception):
     pass
+
+
+def _flag(value):
+    """A checkbox value from JSON or a form: true / "true" / "1" / "on" (anything else is false)."""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("true", "1", "on", "yes")
+
+
+def _series_prefix(lem):
+    """The ticket's series prefix in its stored number ("FTF-" for "FTF-000123")."""
+    return lem.lem_number.split("-", 1)[0] + "-"
 
 
 class EnvisionFieldTicketHistoryView(APIView):
@@ -1752,6 +1926,9 @@ class EnvisionFieldTicketHistoryView(APIView):
             by = snapshot.created_by if snapshot else lem.requester
             versions.append({
                 "revision": number,
+                # Save number (1 = as first issued) and the number this version printed with (corrections that
+                # didn't count as a revision print the same number as the version before).
+                "save_number": number + 1,
                 "display_number": lem.ticket_number_for(number),
                 "is_current": is_current,
                 "created_at": snapshot.created_at if snapshot else lem.created_at,

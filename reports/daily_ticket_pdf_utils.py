@@ -262,8 +262,9 @@ def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last
     fields = [
         ("DATE", ticket_date, 11),
         ("JOB LOCATION", filled.get("location", ""), 9),
-        ("EMPLOYEE", "", 9),
+        ("EMPLOYEE", filled.get("employee", ""), 9),  # the person picked on the form; blank when none was
         ("CONSULTANT'S NAME & EMAIL", filled.get("consultant", ""), 9),
+        ("APPROVER CODE", filled.get("approver", ""), 9),  # the client's ticket approver code, e.g. N344
     ]
     y = box_top - number_h
     for label, value, size in fields:
@@ -327,8 +328,9 @@ def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last
     # ── Labour (left) ────────────────────────────────────────────────────
     table_top = desc_bottom - 8
     split = 312
-    # RT 1x, OT 1.5x, DT 2x (double time: overtime on a stat holiday).
-    labour_cols = [("RT", 24), ("OT", 24), ("DT", 24), ("EMPLOYEE", 96), ("PRICE", 50), ("AMOUNT", split - LEFT - 218)]
+    # RT 1x, OT 1.5x, DT 2x (double time: overtime on a stat holiday); TT travel time, at its own rate.
+    labour_cols = [("RT", 20), ("OT", 20), ("DT", 20), ("TT", 20), ("EMPLOYEE", 88), ("PRICE", 50),
+                   ("AMOUNT", split - LEFT - 218)]
     labour_body_top = _header_row(c, LEFT, split, table_top, labour_cols)
     y = _grid(c, LEFT, split, labour_body_top, LABOUR_ROWS, [w for _, w in labour_cols[:-1]])
     labour_amount_x = split - labour_cols[-1][1]
@@ -342,12 +344,17 @@ def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last
         _text(c, (col_x[0] + col_x[1]) / 2, base, row.get("rt", ""), size=8.5, align="center")
         _text(c, (col_x[1] + col_x[2]) / 2, base, row.get("ot", ""), size=8.5, align="center")
         _text(c, (col_x[2] + col_x[3]) / 2, base, row.get("dt", ""), size=8.5, align="center")
-        _draw_fitted(c, _with_day(row, row.get("name", "")), col_x[3] + 3, col_x[4] - 3, base + 12, ROW_H - 1, 8.5, baseline=base,
+        _text(c, (col_x[3] + col_x[4]) / 2, base, row.get("tt", ""), size=8.5, align="center")
+        _draw_fitted(c, _with_day(row, row.get("name", "")), col_x[4] + 3, col_x[5] - 3, base + 12, ROW_H - 1, 8.5, baseline=base,
                      shrink_to=7, leading=1.08)
-        _text(c, col_x[5] - 3, base, row.get("rate", ""), size=8.5, align="right")
-        _text(c, col_x[6] - 3, base, row.get("amount", ""), size=8.5, align="right")
+        _text(c, col_x[6] - 3, base, row.get("rate", ""), size=8.5, align="right")
+        _text(c, col_x[7] - 3, base, row.get("amount", ""), size=8.5, align="right")
     if is_last and filled.get("labour_total"):
         _text(c, split - 3, labour_bottom + 5.5, filled["labour_total"], size=8.5, bold=True, align="right")
+    if is_last and filled.get("hours_summary"):
+        # Hours by kind, in the TOTAL LABOUR row's empty left side: "Hours: Reg 80 · OT 0 · Travel 8".
+        _draw_fitted(c, filled["hours_summary"], LEFT + 4, labour_amount_x - 70, labour_bottom + ROW_H - 2, ROW_H - 4,
+                     7.5, baseline=labour_bottom + 5.5, shrink_to=6, bold=True)
 
     # ── Material / equipment / totals (right) ────────────────────────────
     gap = 8

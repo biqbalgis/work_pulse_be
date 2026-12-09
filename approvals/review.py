@@ -127,6 +127,8 @@ def _entry_detail(item, ticket_numbers, split=None):
         "rt_hours": _money(split.rt) if split else None,
         "ot_hours": _money(split.ot) if split else None,
         "dt_hours": _money(split.dt) if split else None,
+        # Travel time (field tickets): apart from the hours above.
+        "tt_hours": _money(entry.tt_hours) if getattr(entry, "tt_hours", None) else None,
         "stat_holiday": split.holiday_name if split else "",
         "lines": lines,
         "lines_total": _money(sum(line["amount"] or 0 for line in lines)) if billable else None,

@@ -81,8 +81,18 @@ def _resolve_entry_values(data, existing_entry=None):
     start_dt = envision_local_to_utc(entry_date, data["start_time"])
     end_dt = envision_local_to_utc(end_date_val, data["end_time"])
 
-    if end_dt <= start_dt:
-        raise ValueError("end_time must be after start_time.")
+    # Travel time: its own hours and rate, not part of the time worked.
+    tt_hours = Decimal(data.get("tt_hours") or 0)
+    tt_rate = data.get("tt_rate")
+    if tt_hours > 24:
+        raise ValueError("Travel time can't be more than 24 hours.")
+    if tt_hours > 0 and tt_rate is None:
+        raise ValueError("Enter the TT rate for the travel time.")
+
+    # A travel-only day has no time worked: it starts and ends at the same moment.
+    if end_dt < start_dt or (end_dt == start_dt and tt_hours <= 0):
+        raise ValueError("end_time must be after start_time." if tt_hours <= 0 or end_dt < start_dt
+                         else "Enter the RT, OT or TT hours.")
 
     duration_secs  = (end_dt - start_dt).total_seconds()
     duration_hours = Decimal(duration_secs / 3600).quantize(Decimal("0.01"))
@@ -95,6 +105,7 @@ def _resolve_entry_values(data, existing_entry=None):
             raise ValueError(f"Regular ({rt_hours}) + overtime ({ot_hours}) hours must add up to the "
                              f"{duration_hours} hours worked.")
 
+    travel = (tt_hours * Decimal(tt_rate or 0)).quantize(Decimal("0.01")) if tt_hours > 0 else Decimal("0")
     return {
         "user": target_user,
         "workspace": workspace,
@@ -108,12 +119,15 @@ def _resolve_entry_values(data, existing_entry=None):
         "ot_hours": ot_hours,
         "rt_rate": Decimal(rt_rate) if rt_rate is not None else None,
         "ot_rate": Decimal(ot_rate) if ot_rate is not None else None,
+        "tt_hours": tt_hours if tt_hours > 0 else None,
+        "tt_rate": Decimal(tt_rate) if tt_hours > 0 else None,
+        # Labour (RT x RT rate + OT x OT rate, or the job-title rate) plus the travel time.
         "cost": (
             (Decimal(rt_hours or 0) * Decimal(rt_rate or 0) + Decimal(ot_hours or 0) * Decimal(ot_rate or 0))
             .quantize(Decimal("0.01"))
             if rt_rate is not None or ot_rate is not None
             else labour_cost(duration_hours, hourly_rate)
-        ),
+        ) + travel,
     }
 
 
@@ -209,6 +223,8 @@ def create_field_ticket_entry(request, data):
         ot_hours=values["ot_hours"],
         rt_rate=values["rt_rate"],
         ot_rate=values["ot_rate"],
+        tt_hours=values["tt_hours"],
+        tt_rate=values["tt_rate"],
         billable=data.get("billable", False),
         meals=data.get("meals", False),
         hotels=data.get("hotels", False),
@@ -261,6 +277,8 @@ def update_field_ticket_entry(request, time_entry, data):
     time_entry.ot_hours = values["ot_hours"]
     time_entry.rt_rate = values["rt_rate"]
     time_entry.ot_rate = values["ot_rate"]
+    time_entry.tt_hours = values["tt_hours"]
+    time_entry.tt_rate = values["tt_rate"]
     time_entry.billable = data.get("billable", False)
     time_entry.meals = data.get("meals", False)
     time_entry.hotels = data.get("hotels", False)

@@ -109,6 +109,6 @@ def notify_ticket(lem, actor, kind, note=""):
         recipients += _ticket_approvers(lem)
     workspace = lem.project.workspace if lem.project_id else None
     # The link searches the number without its revision ("26-000062"), so it still finds the ticket once it's
-    # revised again.
-    return notify(recipients, actor, kind, title, message, f"/field-tickets?ticket={quote(lem.ticket_number_for(0))}",
+    # revised again (and, if the number is changed later, by its old number).
+    return notify(recipients, actor, kind, title, message, f"/field-tickets?ticket={quote(lem.bare_number)}",
                   workspace, "field_ticket", lem.id)

@@ -272,7 +272,8 @@ class ReportDashboardEntriesView(_ReportDashboardBase):
             order_by = [f"{sign}{f}" for f in fields] + ["-start_time", "-created_at"]
         else:
             order_by = ["-start_time", "-created_at"]
-        qs = _with_asset_cost(qs.filter(duration__gt=0)).select_related(
+        # Time worked, or a travel-only day (no worked time, only travel time).
+        qs = _with_asset_cost(qs.filter(Q(duration__gt=0) | Q(tt_hours__gt=0))).select_related(
             "user", "project", "project__client", "task"
         ).order_by(*order_by)
         count = qs.count()

@@ -27,6 +27,11 @@ class TimeEntry(SoftDeleteModel):
     # (hourly_rate) with the 1.5x / 2x premiums.
     rt_rate = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     ot_rate = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    # Travel time typed on a field ticket and its hourly rate. Kept apart from RT / OT: it isn't part of the
+    # duration (worked hours), never counts toward the day's first 8 hours or overtime, and bills at its own rate
+    # (the amount is in `cost`). A travel-only day is an entry with no duration and TT hours.
+    tt_hours = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
+    tt_rate = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     hourly_rate = models.DecimalField(max_digits=8, decimal_places=2, null=True)  # NEW
     cost = models.DecimalField(max_digits=12, decimal_places=2, default=0)  # NEW
     billable = models.BooleanField(default=False)

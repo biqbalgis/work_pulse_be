@@ -13,7 +13,7 @@ from collections import OrderedDict
 from datetime import date as date_cls
 from decimal import ROUND_HALF_UP, Decimal
 
-from core.utils.pay_rules import DAILY_RT_HOURS, entry_day, split_entries
+from core.utils.pay_rules import DAILY_RT_HOURS, entry_day, entry_travel_amount, split_entries
 from projects.role_utils import DEFAULT_JOB_TITLE_NAME
 from .cost_sheet_pdf_utils import generate_cost_sheet_pdf
 from .daily_ticket_pdf_utils import generate_daily_ticket_pdf
@@ -88,6 +88,17 @@ def _add_rate_usage(rates, usage, entry, split, day=None):
     row["amount"] += Decimal(usage.cost or 0)
 
 
+def hours_summary(totals):
+    """"Hours: Reg 80 · OT 2 · Travel 8" (double time only when there is some); "" when the ticket has no hours."""
+    if not any(totals.values()):
+        return ""
+    parts = [f"Reg {_hours(totals['rt']) or '0'}", f"OT {_hours(totals['ot']) or '0'}"]
+    if totals.get("dt"):
+        parts.append(f"DT {_hours(totals['dt'])}")
+    parts.append(f"Travel {_hours(totals.get('tt') or Decimal('0')) or '0'}")
+    return "Hours: " + " · ".join(parts)
+
+
 def _usage_parts(usage, quantity, split):
     """An hourly item's regular / overtime / double-time hours: as typed on the ticket, else in the same shares
     as its person's time."""
@@ -121,10 +132,29 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
 
     # ── Labour: one row per person + job title, RT/OT/DT by the pay rules ───
     labour = OrderedDict()
+    travel = OrderedDict()  # travel time: one row per person, day and TT rate, apart from RT / OT
     for entry in entries:
         # The person's labour billed as a rate (e.g. Forman): one row with their name and the rate as classification.
         as_rate = next((u for u in entry.asset_usages.all() if getattr(u, "bills_labour", False)), None)
         day = day_of(entry)
+        travel_amount = entry_travel_amount(entry)
+        if getattr(entry, "tt_hours", None):
+            trip = travel.setdefault((day, entry.user_id, Decimal(entry.tt_rate or 0)), {
+                "day": day,
+                "name": entry.user.get_full_name() or entry.user.email,
+                "rate": Decimal(entry.tt_rate or 0),
+                "hours": Decimal("0"),
+                "amount": Decimal("0"),
+                "meals": False,
+                "hotel": False,
+            })
+            trip["hours"] += Decimal(entry.tt_hours)
+            trip["amount"] += travel_amount
+            if not entry.duration and as_rate is None:
+                # A travel-only day: no labour row; its meals / hotel go on the travel row.
+                trip["meals"] = trip["meals"] or entry.meals
+                trip["hotel"] = trip["hotel"] or entry.hotels
+                continue
         key = (day, entry.user_id, ("rate", as_rate.asset_id) if as_rate else entry.job_title_id)
         job_title = entry.job_title.name if entry.job_title and entry.job_title.name != DEFAULT_JOB_TITLE_NAME else ""
         row = labour.setdefault(key, {
@@ -153,7 +183,8 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
         else:
             for part in ("rt", "ot", "dt"):
                 row[part] += getattr(splits[entry.id], part)
-            row["amount"] += Decimal(entry.cost or 0)
+            # The entry's cost includes its travel time, which prints on its own row.
+            row["amount"] += Decimal(entry.cost or 0) - travel_amount
             if row["rate"] is None and entry.hourly_rate is not None:
                 row["rate"] = Decimal(entry.hourly_rate)
         row["meals"] = row["meals"] or entry.meals
@@ -177,6 +208,29 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
             # No labour rate (the person is billed through their crew rates): no labour amount either.
             "amount": _money(row["amount"]) if row["rate"] is not None else "",
         }, row["day"]))
+
+    # Travel time: its own row per person (hours in the TT column, at the TT rate), never in RT / OT.
+    for trip in travel.values():
+        labour_total += trip["amount"]
+        labour_rows.append(with_day({
+            "name": f"Travel - {trip['name']}",
+            "classification": "Travel",
+            "activity": activity(trip["day"]),
+            "uom": "Hour",
+            "rate": _money(trip["rate"]),
+            "hours": _hours(trip["hours"]),
+            "rt": "",
+            "ot": "",
+            "dt": "",
+            "tt": _hours(trip["hours"]),
+            "subsistence": ", ".join(label for label, on in (("Meals", trip["meals"]), ("Hotel", trip["hotel"])) if on),
+            "amount": _money(trip["amount"]),
+        }, trip["day"]))
+
+    # Hours on the ticket by kind, printed under the labour table: regular, overtime (and double time) and travel
+    # kept apart, e.g. "Reg 80 · OT 0 · Travel 8". People's own hours only (not rate or equipment lines).
+    hour_totals = {part: sum((row[part] for row in labour.values()), Decimal("0")) for part in ("rt", "ot", "dt")}
+    hour_totals["tt"] = sum((trip["hours"] for trip in travel.values()), Decimal("0"))
 
     # ── Equipment: one row per asset ─────────────────────────────────────
     equipment = OrderedDict()
@@ -282,6 +336,7 @@ def build_boss_ticket_data(entries, project, task, prepared_by=None, ticket_equi
         "description": " ".join(descriptions),
         "labour": labour_rows,
         "equipment": equipment_rows,
+        "hours_summary": hours_summary(hour_totals),
         "labour_total": _money(labour_total),
         "equipment_total": _money(equipment_total),
         "subtotal": _money(labour_total + equipment_total),

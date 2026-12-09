@@ -41,6 +41,10 @@ class LEMReport(SoftDeleteModel):
     # 0 = the ticket as first issued; incremented each time an admin revises it (see LEMRevision). lem_number
     # itself never changes — the revision is shown as a suffix, e.g. "000012-R01".
     revision = models.PositiveIntegerField(default=0)
+    # The revision printed after the number ("-R01"). Only saves marked "Counts as a revision" move it on, so a
+    # correction can keep the number as it was. Blank = same as `revision` (tickets from before this).
+    # The lem_number itself can be changed on a revision; each LEMRevision keeps the number it was issued with.
+    printed_revision = models.PositiveIntegerField(null=True, blank=True)
 
     # The BOSS paper template the ticket was issued on ("daily_ticket" / "cost_sheet"). Every re-download and
     # revision prints on this same template.
@@ -128,9 +132,14 @@ class LEMReport(SoftDeleteModel):
                                       changed_by=user)
 
     @property
+    def current_printed_revision(self):
+        """The revision printed on the current version ("-R01"); see printed_revision."""
+        return self.revision if self.printed_revision is None else self.printed_revision
+
+    @property
     def display_number(self):
         """Bare number without the FT-/FTF-/CT- prefix, plus "-R01" style suffix once revised."""
-        return format_display_number(self.lem_number, self.revision)
+        return format_display_number(self.lem_number, self.current_printed_revision)
 
     @property
     def ticket_number(self):
@@ -138,13 +147,40 @@ class LEMReport(SoftDeleteModel):
         return self.ticket_number_for(self.revision)
 
     @property
+    def bare_number(self):
+        """The number people see, without any revision suffix ("26-000123", "EA-456")."""
+        return self._shown_number(self.lem_number, 0)
+
+    @property
     def last_day(self):
         """The ticket's last day: lem_end_date on a multi-day ticket, else lem_date."""
         return self.lem_end_date or self.lem_date
 
     def ticket_number_for(self, revision):
+        """The number version `revision` (internal, see LEMRevision) was issued with: the current number for the
+        current version; for an earlier one the number stored with it (it may have had another number or
+        suffix since)."""
+        if revision == self.revision:
+            return self._shown_number(self.lem_number, self.current_printed_revision)
+        issued = self._issued_numbers().get(revision)
+        if issued:
+            return issued
+        # Versions saved before the issued number was kept: the number and suffix then always followed the revision.
+        return self._shown_number(self.lem_number, revision)
+
+    def _issued_numbers(self):
+        """{revision: ticket number as issued} of the stored versions (read once per instance)."""
+        if self.pk is None:
+            return {}
+        cached = getattr(self, "_issued_numbers_cache", None)
+        if cached is None:
+            cached = dict(self.revisions.exclude(ticket_number="").values_list("revision", "ticket_number"))
+            self._issued_numbers_cache = cached
+        return cached
+
+    def _shown_number(self, lem_number, printed_revision):
         day = self.lem_date or (timezone.localtime(self.created_at).date() if self.created_at else None)
-        base = format_display_number(self.lem_number, revision)
+        base = format_display_number(lem_number, printed_revision)
         # A typed number ("26-001", "EA-365") is shown as typed; our own numbers get the ticket's year in front.
         if self.number_as_typed or not base[:1].isdigit():
             return base
@@ -191,6 +227,11 @@ class LEMRevision(models.Model):
 
     lem = models.ForeignKey(LEMReport, on_delete=models.CASCADE, related_name="revisions")
     revision = models.PositiveIntegerField()
+    # The number this version was issued with, as shown ("26-000123-R01") and as stored ("FTF-000123"): a later
+    # revision can change the number or keep the suffix, and old numbers still find the ticket. Blank on versions
+    # saved before this was kept.
+    ticket_number = models.CharField(max_length=60, blank=True, default="", db_index=True)
+    lem_number = models.CharField(max_length=40, blank=True, default="")
     report_data = models.JSONField(default=dict)
     time_entry_ids = models.JSONField(default=list)
     created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")

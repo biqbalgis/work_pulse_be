@@ -141,6 +141,9 @@ class FieldTicketEntrySerializer(serializers.Serializer):
     # Regular / overtime hourly rates typed on the line (labour = RT h x RT rate + OT h x OT rate).
     rt_rate     = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
     ot_rate     = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
+    # Travel time and its rate (a rate is needed when there are TT hours); not part of the worked hours.
+    tt_hours    = serializers.DecimalField(max_digits=6, decimal_places=2, min_value=Decimal("0"), max_value=Decimal("24"), required=False, allow_null=True)
+    tt_rate     = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
     assets      = AssetUsageInputSerializer(many=True, required=False, default=list)
 
 

@@ -207,6 +207,10 @@ def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last
     # ── Labour / equipment / materials ───────────────────────────────────
     y = _table(c, y - 6, LABOUR_COLS, LABOUR_ROWS, labour)
     y = _subtotal(c, y, LABOUR_COLS, "EMPLOYEE SUBTOTAL:", filled.get("labour_total", "") if is_last else "")
+    if is_last and filled.get("hours_summary"):
+        # Hours by kind, on the subtotal line's empty left side: "Hours: Reg 80 · OT 0 · Travel 8".
+        _draw_fitted(c, filled["hours_summary"], LEFT + 2, LEFT + 330, y + ROW_H, ROW_H, CELL_SIZE, baseline=y + 3.5,
+                     shrink_to=5.5, bold=True)
     y = _table(c, y - 6, EQUIPMENT_COLS, EQUIPMENT_ROWS, equipment)
     y = _subtotal(c, y, EQUIPMENT_COLS, "EQUIPMENT SUBTOTAL:", filled.get("equipment_total", "") if is_last else "")
     y = _table(c, y - 6, MATERIAL_COLS, 6)
@@ -267,6 +271,7 @@ def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last
         "Service Date:": ticket_date if filled else "",
         "Vendor:": COMPANY_NAME,
         "Amount:": (filled.get("total") or filled.get("subtotal", "")) if is_last else "",
+        "Ticket Approver:": filled.get("approver", ""),
     }
     left_fields = ["Attention:", "Invoice Contact / Department:", "Site Name:", "Job Name:", "Service Date:",
                    "WBS / AFE:", "GL Code:", "MG Code:"]

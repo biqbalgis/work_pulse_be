@@ -20,6 +20,9 @@ class Project(SoftDeleteModel):
     client_hours_rate = models.DecimalField(max_digits=8, decimal_places=4,null=True, blank=True)
     ot_multiplier = models.DecimalField(max_digits=5, decimal_places=2, default=2)  # default double rate
     pm_info = models.JSONField(default=dict, blank=True, null=True)
+    # The client's ticket approver code (e.g. CNRL needs it on every field ticket). Each ticket starts with it and
+    # can change it for that ticket only.
+    approver_code = models.CharField(max_length=60, null=True, blank=True)
     is_active = models.BooleanField(default=True)
     # Archived: closed for good. Hidden from every project list and dropdown (is_active is False too) and no time
     # can be logged or changed on it; reports keep its time up to this moment and nothing after.

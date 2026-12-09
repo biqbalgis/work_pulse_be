@@ -16,7 +16,7 @@ from django.utils import timezone
 
 from workspaces.models import Workspace
 
-from .models import LEMReport
+from .models import LEMReport, LEMRevision
 
 
 class NumberTaken(Exception):
@@ -46,8 +46,15 @@ def ticket_with_number(workspace, number):
         yy, sequence = year_and_sequence.groups()
         match |= Q(number_as_typed=False, lem_date__year=2000 + int(yy),
                    lem_number__in=[f"{p}{sequence}" for p in FIELD_TICKET_PREFIXES])
+    # A number a ticket had before it was renamed is still its own (old links and e-mails find it).
+    match |= Q(pk__in=LEMRevision.objects.filter(ticket_number__iexact=text).values("lem_id"))
     return (LEMReport.all_objects.select_related("project")
             .filter(project__workspace=workspace).filter(match).first())
+
+
+def lock_workspace(workspace):
+    """Hold the workspace's ticket numbers until the surrounding transaction ends (see the module docstring)."""
+    _lock_workspace(workspace)
 
 
 def _lock_workspace(workspace):

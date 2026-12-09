@@ -229,6 +229,14 @@ def entry_rates(entry):
     return rt, ot, ot  # typed lines have no double time; any DT hours are paid at the OT rate
 
 
+def entry_travel_amount(entry):
+    """An entry's travel time amount: TT hours x TT rate (0 without travel time)."""
+    hours = getattr(entry, "tt_hours", None)
+    if not hours:
+        return ZERO
+    return (Decimal(hours) * Decimal(getattr(entry, "tt_rate", None) or 0)).quantize(HUNDREDTH)
+
+
 def entry_labour_amount(entry, split):
     """An entry's labour amount for its split: RT x RT rate + OT x OT rate (+ DT x DT rate)."""
     rates = entry_rates(entry)
@@ -288,7 +296,8 @@ def reprice_days(user_days):
             continue
         split = splits[entry.id]
         amount = entry_labour_amount(entry, split)
-        cost = amount if amount is not None else entry.cost
+        # The cost is the labour plus the travel time (which isn't part of the split).
+        cost = amount + entry_travel_amount(entry) if amount is not None else entry.cost
         if amount is not None and cost != entry.cost:
             TimeEntry.objects.filter(pk=entry.pk).update(cost=cost)
         for usage in entry.asset_usages.all():
