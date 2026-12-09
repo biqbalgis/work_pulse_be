@@ -994,6 +994,8 @@ class EnvisionFieldTicketListView(APIView):
             "revision": lem.revision,
             "display_number": lem.ticket_number,
             "can_revise": not locked and lem.lem_number.startswith(REVISABLE_PREFIX) and self._may(lem, "field_tickets.revise"),
+            # Rebuild the PDF with the current layout (amounts can't change, so invoiced tickets too).
+            "can_regenerate": lem.lem_number.startswith(REVISABLE_PREFIX) and self._may(lem, "field_tickets.revise"),
             "can_delete": not locked and self._may(lem, "field_tickets.delete"),
             # Approved tickets are marked invoiced (see EnvisionLEMInvoiceView); invoicing locks the ticket.
             "can_invoice": lem.status == LEMReport.STATUS_APPROVED and self._may(lem, "field_tickets.invoice"),
@@ -1886,6 +1888,104 @@ class EnvisionFieldTicketReviseView(APIView):
 
 class _PdfFailed(Exception):
     pass
+
+
+REGENERATED_NOTE = "PDF regenerated with the current layout (no amounts changed)"
+
+
+def _issued_totals(report_data):
+    """(subtotal, total) the ticket was issued with, as printed. Tickets from before the BOSS templates kept only
+    their total cost."""
+    boss = report_data.get("boss")
+    if boss is None:
+        total = report_data.get("total_cost", "")
+        return total, total
+    return boss.get("subtotal", ""), boss.get("total", boss.get("subtotal", ""))
+
+
+class EnvisionFieldTicketRegenerateView(APIView):
+    """
+    POST /api/reports/envision/lem/regenerate/   Body: {"lem_number": "FTF-000012"}
+
+    Rebuilds the current version's PDF with today's layout (e.g. every rate in the Price column) from the ticket's
+    own time entries and Equipment list, and replaces the saved print data, so later downloads print the new
+    layout. Only the look changes: number, revision, status, template, days, signature, Employee, Approver and
+    Prepared by stay as issued, and if the subtotal or total would come out different (the entries changed after
+    the ticket was issued) nothing is saved (use Revise for that). Earlier revisions stay exactly as issued.
+    Same permission as Revise; allowed on invoiced tickets too, since the amounts can't change. Responds with the PDF.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        lem = _find_field_ticket_lem(str(request.data.get("lem_number", "")), request.user)
+        if not lem:
+            return Response({"error": "Field ticket not found."}, status=404)
+        if not lem.lem_number.startswith(REVISABLE_PREFIX):
+            return Response({"error": "Only Field Ticket LEMs can be regenerated (not Daily LEM or Costing tickets)."},
+                            status=400)
+        if not _can_revise_lem(request.user, lem):
+            return Response({"error": "You do not have permission to regenerate this field ticket."}, status=403)
+
+        previous = lem.report_data or {}
+        entries = list(
+            lem.time_entries.select_related("user", "job_title").prefetch_related("asset_usages__asset")
+            .order_by("start_time")
+        )
+        equipment = ticket_equipment_of(lem)
+        if not entries and not equipment:
+            return Response({"error": "This ticket has no time entries or equipment left to rebuild it from."},
+                            status=400)
+
+        old_boss = previous.get("boss") or {}
+        prepared_by = lem.requester
+        boss = build_boss_ticket_data(entries, lem.project, lem.task, prepared_by=prepared_by,
+                                      ticket_equipment=equipment, multi_day=bool(previous.get("lem_end_date")))
+        # Kept as issued: who prepared it, the EMPLOYEE box and the approver code.
+        for key in ("prepared_by", "employee", "approver"):
+            if key in old_boss:
+                boss[key] = old_boss[key]
+        if "boss" not in previous:
+            boss["employee"] = _employee_of(previous)[1]
+            approver = previous.get("approver")
+            if isinstance(approver, dict) and approver.get("code"):
+                boss["approver"] = approver["code"]
+
+        issued = _issued_totals(previous)
+        now = (boss.get("subtotal", ""), boss.get("total", boss.get("subtotal", "")))
+        if issued != now:
+            return Response({
+                "error": (f"Can't regenerate: the totals would change (issued {issued[1] or '-'}, now {now[1] or '-'}). "
+                          "The time entries changed after this ticket was issued; use Revise to change its amounts."),
+                "issued_total": issued[1],
+                "new_total": now[1],
+            }, status=409)
+
+        pdf_data = dict(previous)
+        pdf_data["boss"] = boss
+        pdf_data.setdefault("boss_template", lem.template or DEFAULT_TEMPLATE)
+        # One level of the print data as it was before, for audit / undo.
+        pdf_data["boss_before_regenerate"] = old_boss or None
+        try:
+            pdf_buffer, filename = _field_ticket_pdf(lem, pdf_data)
+        except Exception as exc:
+            return Response({"error": f"PDF generation failed: {str(exc)}"}, status=500)
+
+        with transaction.atomic():
+            lem.report_data = pdf_data
+            lem.save(update_fields=["report_data"])
+            # Downloading "revision N" (the current one) prints the same as the ticket.
+            lem.revisions.filter(revision=lem.revision).update(report_data=pdf_data)
+            # A history line, without changing the status or its note.
+            LEMStatusEvent.objects.create(lem=lem, revision=lem.revision, status=lem.status, note=REGENERATED_NOTE,
+                                          changed_by=request.user)
+        pdf_bytes = pdf_buffer.getvalue()
+        store_ticket_pdf(lem, pdf_bytes, filename, request.user)
+
+        response = FileResponse(io.BytesIO(pdf_bytes), as_attachment=True, filename=filename,
+                                content_type="application/pdf")
+        response["X-LEM-Display-Number"] = lem.ticket_number
+        return response
 
 
 def _flag(value):
