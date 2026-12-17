@@ -298,6 +298,12 @@ def reprice_days(user_days):
         amount = entry_labour_amount(entry, split)
         # The cost is the labour plus the travel time (which isn't part of the split).
         cost = amount + entry_travel_amount(entry) if amount is not None else entry.cost
+        # On a one-employee ticket (reports.one_employee): plus its night / stat amounts, kept on the ticket only.
+        if amount is not None:
+            from reports.one_employee import entry_ticket_values, ticket_extra_amount
+            values = entry_ticket_values(entry)
+            if values:
+                cost += ticket_extra_amount(entry, split, values)
         if amount is not None and cost != entry.cost:
             TimeEntry.objects.filter(pk=entry.pk).update(cost=cost)
         for usage in entry.asset_usages.all():

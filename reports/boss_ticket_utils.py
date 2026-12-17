@@ -16,6 +16,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from core.utils.pay_rules import DAILY_RT_HOURS, entry_day, entry_rates, entry_travel_amount, split_entries
 from projects.role_utils import DEFAULT_JOB_TITLE_NAME
 from .cost_sheet_pdf_utils import generate_cost_sheet_pdf
+from .one_employee_ticket_pdf_utils import generate_one_employee_ticket_pdf
 from .daily_ticket_pdf_utils import generate_daily_ticket_pdf
 from .models import DailyTicketDownload
 
@@ -25,6 +26,7 @@ RT_HOURS_PER_DAY = DAILY_RT_HOURS
 BOSS_TEMPLATES = {
     DailyTicketDownload.DAILY_TICKET: (generate_daily_ticket_pdf, "Daily_Ticket"),
     DailyTicketDownload.COST_SHEET: (generate_cost_sheet_pdf, "Daily_Cost_Sheet"),
+    DailyTicketDownload.ONE_EMPLOYEE: (generate_one_employee_ticket_pdf, "One_Employee_Ticket"),
 }
 # Every field ticket prints on a BOSS template; one issued without a choice uses template 1.
 DEFAULT_TEMPLATE = DailyTicketDownload.DAILY_TICKET

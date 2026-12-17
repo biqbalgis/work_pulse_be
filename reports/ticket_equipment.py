@@ -44,6 +44,8 @@ def check_ticket_equipment(rows, workspace_id, first_day=None, last_day=None):
         asset = OrganizationAsset.objects.filter(id=row["asset_id"], workspace_id=workspace_id).first()
         if asset is None:
             raise ValueError(f"Equipment line {index}: that item isn't on this organization's rate sheet.")
+        if asset.charge_type == "percentage":
+            raise ValueError(f"Equipment line {index} ({asset.name}): a percentage can't be an equipment line.")
         operator = None
         if row.get("operator"):
             operator = User.objects.filter(

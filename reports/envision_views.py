@@ -64,6 +64,8 @@ from .boss_ticket_utils import (
     build_boss_ticket_data,
     render_boss_ticket,
 )
+from .one_employee import (INPUT_KEY, ONE_EMPLOYEE_TEMPLATE, build_one_employee_data, check_row,
+                           check_ticket, parse_input)
 from .envision_costing_pdf_utils import generate_envision_costing_pdf
 from .envision_costing_excel_utils import generate_envision_costing_xlsx
 
@@ -94,6 +96,11 @@ def _field_ticket_pdf(lem, report_data):
     # Multi-day tickets print their range ("Nov 24 – 28, 2026").
     end = report_data.get("lem_end_date") or ""
     return render_boss_ticket(template, number, day, data, as_typed=lem.number_as_typed, end_date=end or None)
+
+
+# One-employee tickets (template 3) need their own permission, on top of creating / revising field tickets.
+ONE_EMPLOYEE_PERMISSION = "field_tickets.one_employee"
+NO_ONE_EMPLOYEE_PERMISSION = "You don't have permission to save one-employee tickets."
 
 
 def _invalid_template_response(template):
@@ -557,8 +564,11 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         date_from = date_to = None
         employee_raw = None
         approver_data = {}
+        one_employee_raw = None
         if isinstance(body, dict):
             approver_data = body  # approver_code (optional; left out = the project's)
+            # Template 3: night shift / stat holiday hours and rates and the admin fee (reports.one_employee).
+            one_employee_raw = body.get("one_employee")
             equipment_data = body.get("equipment") or []
             # Who prints in the EMPLOYEE box (optional).
             employee_raw = body.get("employee")
@@ -628,6 +638,18 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
         except ValueError as exc:
             return Response({"error": str(exc), "equipment": [str(exc)]}, status=400)
 
+        # Template 3: one person, one day, no equipment; the night / stat hours fit in the person's RT / OT hours.
+        one_employee_values = None
+        if template == ONE_EMPLOYEE_TEMPLATE:
+            if not has_perm(request.user, project.workspace_id, ONE_EMPLOYEE_PERMISSION):
+                return Response({"error": NO_ONE_EMPLOYEE_PERMISSION}, status=403)
+            try:
+                check_ticket(validated, equipment_data, entry_date, last_date)
+                one_employee_values = parse_input(one_employee_raw, project.workspace_id)
+                check_row(one_employee_values, validated[0])
+            except ValueError as exc:
+                return Response({"error": str(exc), "one_employee": [str(exc)]}, status=400)
+
         # ?lem_number=26-100235: the user's own LEM number (stored as FTF-100235); the next number when none is given.
         typed_lem_number = None
         if (request.query_params.get("lem_number") or "").strip():
@@ -680,7 +702,7 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
             task=task,
             lem_date=entry_date,
             lem_end_date=last_date,
-            report_data={},
+            report_data={INPUT_KEY: one_employee_values} if one_employee_values else {},
         )
         try:
             save_with_next_number(lem_report, workspace, self.FTF_DB_PREFIX, typed_number=typed_lem_number)
@@ -724,11 +746,18 @@ class EnvisionFieldTicketLEMFromPayloadView(APIView):
             "sign_date":        "",
         }
         pdf_data["boss_template"] = template
-        pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=request.user,
-                                                  ticket_equipment=ticket_equipment_of(lem_report),
-                                                  multi_day=bool(last_date))
+        if one_employee_values:
+            pdf_data[INPUT_KEY] = one_employee_values
+            pdf_data["boss"] = build_one_employee_data(entries, project, task, one_employee_values,
+                                                       prepared_by=request.user, ticket_day=entry_date)
+        else:
+            pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=request.user,
+                                                      ticket_equipment=ticket_equipment_of(lem_report),
+                                                      multi_day=bool(last_date))
         pdf_data["employee_id"] = employee_id
-        pdf_data["boss"]["employee"] = employee_name
+        # A one-employee ticket prints its person when no one else is picked for the EMPLOYEE box.
+        pdf_data["boss"]["employee"] = employee_name or (pdf_data["boss"].get("employee", "") if one_employee_values
+                                                         else "")
         _set_approver(pdf_data, approver)
 
         lem_report.report_data = pdf_data
@@ -1593,6 +1622,8 @@ class EnvisionFieldTicketEntriesView(APIView):
             "employee_name": _employee_of(lem.report_data)[1],
             # The ticket's approver as entered; null for a ticket from before approvers (the form uses the project's).
             "approver": (lem.report_data or {}).get("approver"),
+            # Template 3's night shift / stat holiday hours and rates and admin fee (null on other templates).
+            "one_employee": (lem.report_data or {}).get(INPUT_KEY),
             "entries": rows,
         })
 
@@ -1703,17 +1734,36 @@ class EnvisionFieldTicketReviseView(APIView):
             if problem:
                 return Response({"error": problem, "lem_number": [problem]}, status=400)
 
+        # Template 3: one person, one day, no equipment. Its inputs: sent = the new ones; left out = kept as issued.
+        one_employee_values = None
+        template = request.data.get("template") or lem.template or DEFAULT_TEMPLATE
+        if template == ONE_EMPLOYEE_TEMPLATE:
+            if not has_perm(request.user, lem.project.workspace_id, ONE_EMPLOYEE_PERMISSION):
+                return Response({"error": NO_ONE_EMPLOYEE_PERMISSION}, status=403)
+            try:
+                check_ticket(rows, request.data.get("equipment") or [], first_day, last_day)
+                raw = request.data.get("one_employee")
+                if raw is None:
+                    raw = dict((lem.report_data or {}).get(INPUT_KEY) or {})
+                    raw["admin_fee"] = (raw.get("admin_fee") or {}).get("id")
+                    raw["bill_as"] = (raw.get("bill_as") or {}).get("id")
+                one_employee_values = parse_input(raw, lem.project.workspace_id)
+                check_row(one_employee_values, rows[0])
+            except ValueError as exc:
+                return Response({"error": str(exc), "one_employee": [str(exc)]}, status=400)
+            checked_equipment = []  # never an Equipment list
+
         try:
             with transaction.atomic():
                 return self._revise(request, lem, rows, payload_ids, checked_equipment, last_day, employee, approver,
-                                    count_as_revision, new_number)
+                                    count_as_revision, new_number, one_employee_values)
         except ValueError as exc:
             return Response({"error": str(exc)}, status=400)
         except _PdfFailed as exc:
             return Response({"error": f"PDF generation failed: {exc}"}, status=500)
 
     def _revise(self, request, lem, rows, payload_ids, checked_equipment=None, last_day=None, employee=("", ""),
-                approver=NO_APPROVER, count_as_revision=True, new_number=None):
+                approver=NO_APPROVER, count_as_revision=True, new_number=None, one_employee_values=None):
         # Lock the ticket so two admins revising at once get R01 and R02, not two R01s.
         lem = (
             LEMReport.objects.select_for_update(of=("self",))
@@ -1798,6 +1848,16 @@ class EnvisionFieldTicketReviseView(APIView):
             else:
                 approval.delete()
 
+        # Template 3's night / stat inputs are kept on the ticket before its entries are priced (they're part of the
+        # entry's cost); a ticket moved off template 3 drops them.
+        kept = dict(lem.report_data or {})
+        if one_employee_values:
+            kept[INPUT_KEY] = one_employee_values
+        else:
+            kept.pop(INPUT_KEY, None)
+        if kept != (lem.report_data or {}):
+            LEMReport.objects.filter(pk=lem.pk).update(report_data=kept)
+
         # The revision is exactly these rows: link them and price them as this ticket before building from them.
         lem.time_entries.set(final_ids)
         reprice_days({
@@ -1841,11 +1901,17 @@ class EnvisionFieldTicketReviseView(APIView):
         # A revision stays on the ticket's BOSS template unless a different one is asked for.
         template = request.data.get("template") or lem.template or previous.get("boss_template") or DEFAULT_TEMPLATE
         pdf_data["boss_template"] = template
-        pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=lem.requester,
-                                                  ticket_equipment=ticket_equipment_of(lem),
-                                                  multi_day=bool(last_day))
+        if one_employee_values:
+            pdf_data[INPUT_KEY] = one_employee_values
+            pdf_data["boss"] = build_one_employee_data(entries, project, task, one_employee_values,
+                                                       prepared_by=lem.requester, ticket_day=lem.lem_date)
+        else:
+            pdf_data["boss"] = build_boss_ticket_data(entries, project, task, prepared_by=lem.requester,
+                                                      ticket_equipment=ticket_equipment_of(lem),
+                                                      multi_day=bool(last_day))
         pdf_data["employee_id"] = employee[0]
-        pdf_data["boss"]["employee"] = employee[1]
+        pdf_data["boss"]["employee"] = employee[1] or (pdf_data["boss"].get("employee", "") if one_employee_values
+                                                       else "")
         _set_approver(pdf_data, approver)
         try:
             pdf_buffer, filename = _field_ticket_pdf(lem, pdf_data)
@@ -1939,11 +2005,17 @@ class EnvisionFieldTicketRegenerateView(APIView):
 
         old_boss = previous.get("boss") or {}
         prepared_by = lem.requester
-        boss = build_boss_ticket_data(entries, lem.project, lem.task, prepared_by=prepared_by,
-                                      ticket_equipment=equipment, multi_day=bool(previous.get("lem_end_date")))
+        if previous.get(INPUT_KEY) and entries:
+            # Template 3: rebuilt from the same night / stat inputs.
+            boss = build_one_employee_data(entries, lem.project, lem.task, previous[INPUT_KEY],
+                                           prepared_by=prepared_by, ticket_day=lem.lem_date)
+        else:
+            boss = build_boss_ticket_data(entries, lem.project, lem.task, prepared_by=prepared_by,
+                                          ticket_equipment=equipment, multi_day=bool(previous.get("lem_end_date")))
         # Kept as issued: who prepared it, the EMPLOYEE box and the approver code.
         for key in ("prepared_by", "employee", "approver"):
-            if key in old_boss:
+            # A one-employee ticket issued with a blank name gets its person's name.
+            if key in old_boss and not (key == "employee" and not old_boss[key] and previous.get(INPUT_KEY)):
                 boss[key] = old_boss[key]
         if "boss" not in previous:
             boss["employee"] = _employee_of(previous)[1]

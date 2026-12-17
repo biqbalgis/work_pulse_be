@@ -51,6 +51,7 @@ class LEMReport(SoftDeleteModel):
     TEMPLATE_CHOICES = (
         ("daily_ticket", "Template 1 - Daily Ticket"),
         ("cost_sheet", "Template 2 - Daily Cost Sheet"),
+        ("one_employee", "Template 3 - One Employee"),
     )
     template = models.CharField(max_length=20, choices=TEMPLATE_CHOICES, default="daily_ticket")
 
@@ -252,9 +253,11 @@ class DailyTicketDownload(models.Model):
 
     DAILY_TICKET = "daily_ticket"
     COST_SHEET = "cost_sheet"
+    ONE_EMPLOYEE = "one_employee"
     TEMPLATE_CHOICES = (
         (DAILY_TICKET, "Daily Ticket (Template 1)"),
         (COST_SHEET, "Daily Cost Sheet (Template 2)"),
+        (ONE_EMPLOYEE, "One Employee Ticket (Template 3)"),
     )
 
     # Each template has its own number series. The printed number is "<yy>-<sequence>": the counter

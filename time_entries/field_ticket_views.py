@@ -140,6 +140,8 @@ def _create_asset_usages(time_entry, assets, duration_hours):
         if not asset:
             raise ValueError(f"Asset {asset_item['asset_id']} not found.")
         bills_labour = bool(asset_item.get("bills_labour"))
+        if asset.charge_type == "percentage":
+            raise ValueError(f"{asset.name} is a percentage: pick it as a one-employee ticket's admin fee, not on a line.")
         if bills_labour and (asset.is_equipment or asset.charge_type != "hourly"):
             raise ValueError(f"{asset.name} can't be used as a labour rate: pick an hourly rate such as a classification.")
 

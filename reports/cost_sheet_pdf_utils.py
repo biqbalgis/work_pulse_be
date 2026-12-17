@@ -15,7 +15,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
-from .daily_ticket_pdf_utils import INK, LOGO_PATH, NAVY, SUN, _draw_fitted, _text, draw_page_count, paginate_fitted
+from .daily_ticket_pdf_utils import INK, LOGO_PATH, NAVY, SUN, _draw_fitted, _text, draw_page_count
 
 COMPANY_NAME = "Bigstone Oilfield Services & Supplies Ltd."
 COMPANY_ADDRESS = ["#166a, Wabasca-Desmarais, Alberta", "T0G 2K0"]
@@ -80,6 +80,95 @@ def row_height(row, scale=1.0):
 def row_slots(row):
     """Writing lines (11.5pt) a row takes at full size, rounded up."""
     return math.ceil(row_height(row) / ROW_H - 0.01)
+
+
+# Labour and equipment share one block of lines on each page (14 + 10 = 24, the same height as always). A short
+# ticket keeps 14 / 10; a long labour list borrows empty equipment lines (equipment keeps what it needs, at least 3
+# for handwriting), and the other way round, before rows squeeze and before page 2.
+TABLE_LINES = LABOUR_ROWS + EQUIPMENT_ROWS
+MIN_LINES = 3
+
+
+def _lines_for(height):
+    return math.ceil(height / ROW_H - 0.01)
+
+
+def _labour_height(rows, scale):
+    return sum((row_height(row, scale) for row in rows), 0.0)
+
+
+def _equipment_lines(rows):
+    return sum(row_slots(row) for row in rows)
+
+
+def _split(labour_lines, equipment_lines):
+    """(labour, equipment) lines for a page whose rows need these many, or None when they can't share one page."""
+    if labour_lines <= LABOUR_ROWS and equipment_lines <= EQUIPMENT_ROWS:
+        return LABOUR_ROWS, EQUIPMENT_ROWS
+    labour_keep, equipment_keep = max(labour_lines, MIN_LINES), max(equipment_lines, MIN_LINES)
+    if labour_keep + equipment_keep > TABLE_LINES:
+        return None
+    if labour_lines > LABOUR_ROWS:
+        return TABLE_LINES - equipment_keep, equipment_keep
+    return labour_keep, TABLE_LINES - labour_keep
+
+
+def _roomiest_scale(rows, capacity):
+    """The largest scale (1 down to MIN_SCALE) at which `rows` fit `capacity` points, or None."""
+    scale = 1.0
+    while True:
+        if _labour_height(rows, scale) <= capacity + 0.01:
+            return scale
+        if scale <= MIN_SCALE:
+            return None
+        scale = max(MIN_SCALE, round(scale - 0.01, 4))
+
+
+def _take(rows, capacity, height_of):
+    """The leading rows that fit `capacity` (always at least one, so every page makes progress)."""
+    taken, used = [], 0.0
+    for row in rows:
+        height = min(height_of(row), capacity)
+        if taken and used + height > capacity + 0.01:
+            break
+        taken.append(row)
+        used += height
+    return taken
+
+
+def layout_pages(filled):
+    """[(labour_rows, equipment_rows, labour_lines, equipment_lines, labour_scale), ...]. Per page: everything left
+    at full size (sharing lines when needed) -> labour rows squeezed -> a full page and the rest on the next one."""
+    labour = list((filled or {}).get("labour", []))
+    equipment = list((filled or {}).get("equipment", []))
+    pages = []
+    while True:
+        equipment_need = _equipment_lines(equipment)
+        split = _split(_lines_for(_labour_height(labour, 1.0)), equipment_need)
+        if split:
+            pages.append((labour, equipment, split[0], split[1], 1.0))
+            return pages
+        equipment_keep = max(equipment_need, MIN_LINES)
+        if equipment_keep <= TABLE_LINES - MIN_LINES:
+            labour_lines = TABLE_LINES - equipment_keep
+            scale = _roomiest_scale(labour, labour_lines * ROW_H)
+            if scale is not None:
+                pages.append((labour, equipment, labour_lines, TABLE_LINES - labour_lines, scale))
+                return pages
+        # Too much for one page: fill this one, the rest goes on the next.
+        if equipment_need <= MIN_LINES:
+            labour_lines = TABLE_LINES - MIN_LINES
+        elif _lines_for(_labour_height(labour, MIN_SCALE)) <= MIN_LINES:
+            labour_lines = MIN_LINES
+        else:
+            labour_lines = LABOUR_ROWS
+        equipment_lines = TABLE_LINES - labour_lines
+        labour_here = _take(labour, labour_lines * ROW_H, lambda row: row_height(row, MIN_SCALE)) if labour else []
+        equipment_here = (_take(equipment, equipment_lines * ROW_H, lambda row: row_slots(row) * ROW_H)
+                          if equipment else [])
+        scale = _roomiest_scale(labour_here, labour_lines * ROW_H) or MIN_SCALE
+        pages.append((labour_here, equipment_here, labour_lines, equipment_lines, scale))
+        labour, equipment = labour[len(labour_here):], equipment[len(equipment_here):]
 
 
 def _table(c, y_top, columns, rows, data_rows=(), header_h=16, scale=1.0):
@@ -197,11 +286,10 @@ def generate_cost_sheet_pdf(ticket_number: str, ticket_date: str, filled: dict |
     c.setTitle(f"Daily Cost Sheet {ticket_number}")
     c.setAuthor(COMPANY_NAME)
 
-    pages = paginate_fitted(filled, LABOUR_ROWS * ROW_H, row_height, MIN_SCALE, EQUIPMENT_ROWS,
-                            equipment_slots=row_slots)
-    for page_no, (labour, equipment, scale) in enumerate(pages, start=1):
+    pages = layout_pages(filled)
+    for page_no, (labour, equipment, labour_lines, equipment_lines, scale) in enumerate(pages, start=1):
         _draw_page(c, ticket_number, ticket_date, filled or {}, labour, equipment, is_last=page_no == len(pages),
-                   scale=scale)
+                   scale=scale, labour_lines=labour_lines, equipment_lines=equipment_lines)
         draw_page_count(c, page_no, len(pages))
         c.showPage()
 
@@ -210,7 +298,8 @@ def generate_cost_sheet_pdf(ticket_number: str, ticket_date: str, filled: dict |
     return buffer
 
 
-def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last, scale=1.0):
+def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last, scale=1.0,
+               labour_lines=LABOUR_ROWS, equipment_lines=EQUIPMENT_ROWS):
     c.setStrokeColor(INK)
     c.setLineWidth(LINE_W)
 
@@ -252,13 +341,13 @@ def _draw_page(c, ticket_number, ticket_date, filled, labour, equipment, is_last
     )
 
     # ── Labour / equipment / materials ───────────────────────────────────
-    y = _table(c, y - 6, LABOUR_COLS, LABOUR_ROWS, labour, scale=scale)
+    y = _table(c, y - 6, LABOUR_COLS, labour_lines, labour, scale=scale)
     y = _subtotal(c, y, LABOUR_COLS, "EMPLOYEE SUBTOTAL:", filled.get("labour_total", "") if is_last else "")
     if is_last and filled.get("hours_summary"):
         # Hours by kind, on the subtotal line's empty left side: "Hours: Reg 80 · OT 0 · Travel 8".
         _draw_fitted(c, filled["hours_summary"], LEFT + 2, LEFT + 330, y + ROW_H, ROW_H, CELL_SIZE, baseline=y + 3.5,
                      shrink_to=5.5, bold=True)
-    y = _table(c, y - 6, EQUIPMENT_COLS, EQUIPMENT_ROWS, equipment)
+    y = _table(c, y - 6, EQUIPMENT_COLS, equipment_lines, equipment)
     y = _subtotal(c, y, EQUIPMENT_COLS, "EQUIPMENT SUBTOTAL:", filled.get("equipment_total", "") if is_last else "")
     y = _table(c, y - 6, MATERIAL_COLS, 6)
     y = _subtotal(c, y, MATERIAL_COLS, "MATERIALS / SUPPLIES / THIRD-PARTY SUBTOTAL:")

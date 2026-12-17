@@ -61,6 +61,8 @@ CATALOG = [
     ("field_tickets", "Field tickets", [
         ("view", "Open field tickets", "See and download their own tickets."),
         ("add", "Create field tickets", ""),
+        ("one_employee", "One-employee tickets",
+         "See the One employee switch and save one-employee (Template 3) tickets: night shift, stat holiday, admin fee."),
         ("view_all", "View all field tickets", ""),
         ("revise", "Edit / revise field tickets", ""),
         ("delete", "Void / delete field tickets", ""),

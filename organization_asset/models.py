@@ -14,6 +14,9 @@ class OrganizationAsset(SoftDeleteModel):
     CHARGE_TYPE = (
         ("hourly", "Per Hour"),
         ("quantity", "By Quantity"),
+        # A percentage of a ticket's subtotal (e.g. a 25.88% Contractor Administration Fee), kept in quantity_rate.
+        # Picked as a one-employee ticket's admin fee; never a line on someone's time.
+        ("percentage", "Percentage"),
     )
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE)

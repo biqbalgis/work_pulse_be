@@ -18,6 +18,13 @@ class OrganizationAssetSerializer(serializers.ModelSerializer):
         hourly_rate = data["hourly_rate"] if "hourly_rate" in data else (self.instance.hourly_rate if self.instance else None)
         if charge_type == "hourly" and not hourly_rate:
             raise serializers.ValidationError("Hourly assets require hourly_rate.")
+        if charge_type == "percentage":
+            # The percentage is kept in quantity_rate (25.88 = 25.88%).
+            percent = data["quantity_rate"] if "quantity_rate" in data else (
+                self.instance.quantity_rate if self.instance else None)
+            if percent is None or not (0 < percent <= 100):
+                raise serializers.ValidationError({"quantity_rate": "Enter a percentage between 0 and 100."})
+            data["hourly_rate"] = None
         # Overtime / double-time rates are optional (blank = the regular rate) and only for hourly items.
         if charge_type != "hourly":
             data["overtime_rate"] = None

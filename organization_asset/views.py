@@ -51,7 +51,7 @@ class OrganizationAssetViewSet(viewsets.ModelViewSet):
         qs = qs.select_related("workspace").annotate(
             effective_rate=Case(
                 When(charge_type='hourly', then=F('hourly_rate')),
-                When(charge_type='quantity', then=F('quantity_rate')),
+                When(charge_type__in=('quantity', 'percentage'), then=F('quantity_rate')),
                 default=Value(0),
                 output_field=DecimalField(max_digits=10, decimal_places=2),
             )
