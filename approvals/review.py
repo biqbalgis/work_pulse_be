@@ -14,6 +14,7 @@ from django.utils import timezone
 
 from core.utils.envision_time import utc_to_envision_local
 from core.utils.pay_rules import split_entries
+from time_entries.models import entry_delete_block
 
 from .models import TimeEntryApprovalItem
 from .utils import calculate_rt_ot_and_cost
@@ -127,6 +128,9 @@ def _entry_detail(item, ticket_numbers, split=None):
         # The ticket's own number (e.g. FTF-26-000071), to open it for editing; its status (invoiced: locked).
         "source_lem_number": ticket.lem_number if ticket else "",
         "source_status": ticket.status if ticket else "",
+        # Why the entry can't be deleted ("" when it can: waiting / rejected, also on a field ticket that has other
+        # entries), whoever is looking; permissions are checked apart.
+        "delete_block": entry_delete_block(entry),
         # Regular / overtime (1.5x) / double time (2x) hours by the pay rules (core.utils.pay_rules).
         "rt_hours": _money(split.rt) if split else None,
         "ot_hours": _money(split.ot) if split else None,
@@ -147,7 +151,7 @@ def week_detail(approval, splits=None, billed=None):
         .select_related(
             "decided_by", "time_entry__project__client", "time_entry__task", "time_entry__job_title",
         )
-        .prefetch_related("time_entry__asset_usages__asset", "time_entry__lem_reports")
+        .prefetch_related("time_entry__asset_usages__asset", "time_entry__lem_reports__time_entries")
         .order_by("time_entry__start_time")
     )
     ticket_numbers = {}

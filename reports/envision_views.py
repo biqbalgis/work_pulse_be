@@ -1787,7 +1787,9 @@ class EnvisionFieldTicketReviseView(APIView):
 
     def _revise(self, request, lem, rows, payload_ids, checked_equipment=None, last_day=None, employee=("", ""),
                 approver=NO_APPROVER, count_as_revision=True, new_number=None, one_employee_values=None,
-                first_day=None):
+                first_day=None, drop_entry=None, extra_note=""):
+        """rows None with drop_entry: only that entry comes off the ticket; everyone else's time stays exactly as
+        it is (deleting one person's time from the timesheet or the Approvals page)."""
         # Lock the ticket so two admins revising at once get R01 and R02, not two R01s.
         lem = (
             LEMReport.objects.select_for_update(of=("self",))
@@ -1853,7 +1855,9 @@ class EnvisionFieldTicketReviseView(APIView):
 
         final_ids = []
         approvals = {}
-        for index, row in enumerate(rows):
+        if rows is None:
+            final_ids = [entry_id for entry_id in existing if entry_id != drop_entry]
+        for index, row in enumerate(rows or []):
             row = dict(row)
             entry_id = row.pop("id", None)
             try:
@@ -1906,7 +1910,7 @@ class EnvisionFieldTicketReviseView(APIView):
         project, task = lem.project, lem.task
         previous = lem.report_data or {}
         new_revision = lem.revision + 1
-        date_str = (lem.lem_date or rows[0]["date"]).strftime("%Y-%m-%d")
+        date_str = (lem.lem_date or (rows[0]["date"] if rows else entry_day(entries[0]))).strftime("%Y-%m-%d")
         pm_info = project.pm_info or {}
         labour_rows, equipment_rows, total_cost = _build_field_ticket_labour_and_equipment(entries)
 
@@ -1932,7 +1936,8 @@ class EnvisionFieldTicketReviseView(APIView):
             "sign_date":        previous.get("sign_date", ""),
         }
         # A revision stays on the ticket's BOSS template unless a different one is asked for.
-        template = request.data.get("template") or lem.template or previous.get("boss_template") or DEFAULT_TEMPLATE
+        template = ((request.data.get("template") if rows is not None else None)
+                    or lem.template or previous.get("boss_template") or DEFAULT_TEMPLATE)
         pdf_data["boss_template"] = template
         if one_employee_values:
             pdf_data[INPUT_KEY] = one_employee_values
@@ -1970,6 +1975,8 @@ class EnvisionFieldTicketReviseView(APIView):
             note += f". Number changed from {old_number} to {lem.bare_number}"
         if old_day and lem.lem_date != old_day:
             note += f". Date moved from {old_day:%b %d, %Y} to {lem.lem_date:%b %d, %Y}"
+        if extra_note:
+            note += f". {extra_note}"
         lem.set_status(LEMReport.STATUS_PENDING, request.user, note)
         notify_ticket(lem, request.user, Notification.TICKET_UPDATED)
 
@@ -1989,6 +1996,41 @@ class EnvisionFieldTicketReviseView(APIView):
 
 class _PdfFailed(Exception):
     pass
+
+
+NO_REVISE_TO_DELETE = 'You need "Edit / revise field tickets" to delete time that is on a field ticket.'
+
+
+def remove_entry_from_ticket(request, entry):
+    """Delete one person's time that is on a field ticket: their line comes off the ticket, which is repriced and
+    reissued as a new revision (PDF, history note, back to pending), with their equipment lines and approval item.
+    The caller has already checked the entry may be deleted (entry_delete_block: not approved, not invoiced, not
+    the ticket's only entry). Raises PermissionError without the revise permission, ValueError otherwise."""
+    ticket = entry.field_ticket()
+    lem = LEMReport.objects.select_related("project__workspace").get(pk=ticket.pk)
+    if not lem.lem_number.startswith(REVISABLE_PREFIX):
+        raise ValueError(NOT_REVISABLE_MESSAGE)
+    if lem.status == LEMReport.STATUS_INVOICED:
+        raise ValueError(INVOICED_LOCKED_MESSAGE)
+    if not _can_revise_lem(request.user, lem):
+        raise PermissionError(NO_REVISE_TO_DELETE)
+    template = lem.template or (lem.report_data or {}).get("boss_template") or DEFAULT_TEMPLATE
+    if template == ONE_EMPLOYEE_TEMPLATE or not lem.time_entries.filter(is_deleted=False).exclude(pk=entry.pk).exists():
+        raise ValueError(f"This is the only entry on field ticket {lem.ticket_number}. "
+                         "Use Edit ticket to change or remove the ticket.")
+    hours = (Decimal(entry.duration or 0) / 60).quantize(Decimal("0.01")).normalize()
+    who = entry.user.get_full_name() or entry.user.email
+    by = request.user.get_full_name() or request.user.email
+    note = f"Entry for {who} ({hours:f} h) deleted by {by}"
+    try:
+        EnvisionFieldTicketReviseView()._revise(
+            request, lem, None, [], checked_equipment=None, last_day=lem.lem_end_date,
+            employee=_employee_of(lem.report_data),
+            approver=_approver_from({}, (lem.report_data or {}).get("approver") or NO_APPROVER),
+            count_as_revision=True, drop_entry=entry.pk, extra_note=note,
+        )
+    except _PdfFailed as exc:
+        raise ValueError(f"PDF generation failed: {exc}") from exc
 
 
 REGENERATED_NOTE = "PDF regenerated with the current layout (no amounts changed)"

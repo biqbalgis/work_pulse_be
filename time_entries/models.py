@@ -95,3 +95,24 @@ def entry_lock_reason(entry):
     if project is not None and project.archived_at is not None:
         return f"Project {project.name} is archived, so its time can't be changed."
     return ""
+
+
+def entry_delete_block(entry):
+    """Why nobody can delete this entry, or "". Approved time stays (an approver rejects it first); time on a field
+    ticket can be deleted while the ticket is waiting or rejected (the person's line comes off the ticket), but not
+    once it's invoiced, nor when it's the ticket's only entry (Edit ticket changes or removes the ticket then);
+    time on an archived project stays."""
+    if entry.is_locked:
+        return APPROVED_LOCK_MESSAGE
+    ticket = entry.field_ticket()
+    if ticket is not None:
+        if ticket.status == "invoiced":
+            return f"This time is on field ticket {ticket.ticket_number}, which is invoiced, so it can't be changed."
+        others = [e for e in ticket.time_entries.all() if not e.is_deleted and e.pk != entry.pk]
+        if not others:
+            return (f"This is the only entry on field ticket {ticket.ticket_number}. "
+                    "Use Edit ticket to change or remove the ticket.")
+    project = entry.project if entry.project_id else None
+    if project is not None and project.archived_at is not None:
+        return f"Project {project.name} is archived, so its time can't be changed."
+    return ""

@@ -24,7 +24,7 @@ from approvals.review import refresh_week_status, resubmit_entry
 from core.utils.pay_rules import split_entries
 from approvals.utils import get_week_bounds
 from reports.models import LEMReport
-from .models import APPROVED_LOCK_MESSAGE, TimeEntry
+from .models import APPROVED_LOCK_MESSAGE, TimeEntry, entry_delete_block
 from .serializers import (
     TimeEntrySerializer,
     BulkTimeEntrySerializer,
@@ -97,7 +97,7 @@ class TimeEntryViewSet(viewsets.ModelViewSet):
                     "timeentryapprovalitem_set",
                     queryset=TimeEntryApprovalItem.objects.select_related("decided_by"),
                 ),
-                "lem_reports",
+                "lem_reports__time_entries",
             )
         return queryset
 
@@ -425,14 +425,32 @@ class TimeEntryViewSet(viewsets.ModelViewSet):
         can_delete_all = has_perm(self.request.user, instance.workspace_id, "timesheet.delete_all")
         if instance.user_id != self.request.user.id and not can_delete_all:
             raise PermissionDenied("You don't have permission to delete other people's time.")
-        # Time on a field ticket (linked to it) comes off by revising the ticket, and approved time stays (an approver
-        # rejects it first to unlock it), for everyone.
-        reason = instance.timesheet_lock_reason()
+        # Approved time stays (an approver rejects it first to unlock it), for everyone; so does time on an invoiced
+        # ticket, a ticket's only entry and time on an archived project.
+        reason = entry_delete_block(instance)
         if reason:
             raise ValidationError(reason)
-        if instance.is_locked:
-            raise ValidationError(APPROVED_LOCK_MESSAGE)
-        ensure_open(instance.project)  # time on an archived project stays as it was
+        ensure_open(instance.project)
+
+        # Time on a waiting or rejected field ticket: the person's line comes off the ticket, which is reissued as a
+        # new revision (this needs "Edit / revise field tickets" too).
+        if instance.field_ticket() is not None:
+            from reports.envision_views import remove_entry_from_ticket  # reports imports this app
+            approvals = list(TimeEntryApproval.objects.filter(items__time_entry=instance).distinct())
+            entry_id = instance.id
+            try:
+                with transaction.atomic():
+                    remove_entry_from_ticket(self.request, instance)
+            except PermissionError as exc:
+                raise PermissionDenied(str(exc))
+            except ValueError as exc:
+                raise ValidationError(str(exc))
+            for approval in approvals:
+                if TimeEntryApproval.objects.filter(pk=approval.pk).exists():
+                    refresh_week_status(approval)
+            log_activity(self.request.user, action="DELETE", model_name="TimeEntry", object_id=entry_id,
+                         request=self.request)
+            return
 
         # Older LEMs list their people by name only (no linked entries): someone deleting their own time can't take
         # away time such a LEM shows. People who may delete anyone's time can.
@@ -460,6 +478,8 @@ class TimeEntryViewSet(viewsets.ModelViewSet):
 
         for approval in approvals:
             self._sync_approval_after_delete(approval)
+            if TimeEntryApproval.objects.filter(pk=approval.pk).exists():
+                refresh_week_status(approval)
 
         log_activity(
             self.request.user,
@@ -635,7 +655,8 @@ class BulkTimeEntryDeleteView(APIView):
     POST /api/time_entries/bulk-delete/   Body: {"ids": ["<time entry id>", ...]}
 
     Deletes each entry by the same rules as deleting one (own time, or anyone's with "Delete others' time"; never
-    approved time, time on a field ticket or on an archived project). Locked or refused entries are skipped with
+    approved time, time on an invoiced ticket, a ticket's only entry, or time on an archived project; time on a
+    waiting / rejected ticket comes off the ticket as a new revision). Locked or refused entries are skipped with
     their reason; the rest go, and their weeks' totals are worked out again.
     Responds {"deleted": [ids], "skipped": [{"id", "error"}]}.
     """
@@ -668,7 +689,8 @@ class BulkTimeEntryDeleteView(APIView):
                 continue
             try:
                 with transaction.atomic():
-                    deleter.perform_destroy(entry)
+                    # Fresh each time: an earlier delete may have changed the same field ticket.
+                    deleter.perform_destroy(TimeEntry.objects.get(pk=entry.pk))
                 deleted.append(entry_id)
             except (ValidationError, PermissionDenied) as exc:
                 detail = exc.detail

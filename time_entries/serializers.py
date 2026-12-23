@@ -5,7 +5,7 @@ from django.utils import timezone
 
 from organization_asset.models import AssetUsage
 from user_permissions.access import has_perm
-from .models import TimeEntry, entry_lock_reason
+from .models import TimeEntry, entry_delete_block, entry_lock_reason
 
 class AssetUsageOutputSerializer(serializers.ModelSerializer):
     asset_name = serializers.CharField(source="asset.name", read_only=True)
@@ -93,16 +93,23 @@ class TimeEntrySerializer(serializers.ModelSerializer):
         user = getattr(request, "user", None)
         if user is None or not user.is_authenticated:
             return None
-        reason = entry_lock_reason(obj)
-        if reason:
-            return {"can_edit": False, "can_delete": False, "locked_reason": reason}
+        # Editing and deleting have their own rules: time on a waiting / rejected field ticket is edited through the
+        # ticket but can be deleted here (its line comes off the ticket), unless it's the ticket's only entry.
+        edit_reason = entry_lock_reason(obj)
+        delete_reason = entry_delete_block(obj)
         own = obj.user_id == user.id
-        can_edit = own or self._may(user, obj.workspace_id, "timesheet.edit_all")
-        can_delete = own or self._may(user, obj.workspace_id, "timesheet.delete_all")
+        can_edit = not edit_reason and (own or self._may(user, obj.workspace_id, "timesheet.edit_all"))
+        can_delete = not delete_reason and (own or self._may(user, obj.workspace_id, "timesheet.delete_all"))
+        if can_delete and obj.field_ticket() is not None:
+            can_delete = self._may(user, obj.workspace_id, "field_tickets.revise")
+            if not can_delete:
+                delete_reason = 'Deleting time on a field ticket needs "Edit / revise field tickets".'
+        no_perm = "You don't have permission to change other people's time."
         return {
             "can_edit": can_edit,
             "can_delete": can_delete,
-            "locked_reason": "" if can_edit or can_delete else "You don't have permission to change other people's time.",
+            "locked_reason": edit_reason or ("" if can_edit or can_delete else no_perm),
+            "delete_reason": "" if can_delete else (delete_reason or no_perm),
         }
 
     def get_review(self, obj):
