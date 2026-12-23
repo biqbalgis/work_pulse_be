@@ -191,6 +191,11 @@ class BulkTimeEntryEditSerializer(serializers.Serializer):
     billable = serializers.BooleanField(required=False)
     meals = serializers.BooleanField(required=False)
     hotels = serializers.BooleanField(required=False)
+    # Typed regular / overtime hours: the end time becomes start + RT + OT. Left out: the times as sent.
+    rt_hours = serializers.DecimalField(max_digits=5, decimal_places=2, min_value=Decimal("0"),
+                                        max_value=Decimal("24"), required=False, allow_null=True)
+    ot_hours = serializers.DecimalField(max_digits=5, decimal_places=2, min_value=Decimal("0"),
+                                        max_value=Decimal("24"), required=False, allow_null=True)
 
 
 class BulkTimeEntryOutputSerializer(serializers.ModelSerializer):
@@ -203,6 +208,16 @@ class BulkTimeEntryOutputSerializer(serializers.ModelSerializer):
     end_date = serializers.SerializerMethodField()
     start_time = serializers.SerializerMethodField()
     end_time = serializers.SerializerMethodField()
+    # For the Update Time list: names, hours by pay category, approval status, field tickets, and why it's locked.
+    project_name = serializers.SerializerMethodField()
+    task_name = serializers.SerializerMethodField()
+    hours = serializers.SerializerMethodField()
+    rt_hours = serializers.SerializerMethodField()
+    ot_hours = serializers.SerializerMethodField()
+    status = serializers.SerializerMethodField()
+    lem_numbers = serializers.SerializerMethodField()
+    field_ticket = serializers.SerializerMethodField()
+    locked_reason = serializers.SerializerMethodField()
 
     class Meta:
         model = TimeEntry
@@ -210,6 +225,15 @@ class BulkTimeEntryOutputSerializer(serializers.ModelSerializer):
             "id",
             "user",
             "user_uuid",
+            "project_name",
+            "task_name",
+            "hours",
+            "rt_hours",
+            "ot_hours",
+            "status",
+            "lem_numbers",
+            "field_ticket",
+            "locked_reason",
             "project",
             "job_title",
             "task",
@@ -222,6 +246,47 @@ class BulkTimeEntryOutputSerializer(serializers.ModelSerializer):
             "meals",
             "hotels",
         ]
+
+    def get_project_name(self, obj):
+        return obj.project.name if obj.project_id else ""
+
+    def get_task_name(self, obj):
+        return obj.task.name if obj.task_id else ""
+
+    def get_hours(self, obj):
+        return str((Decimal(obj.duration or 0) / 60).quantize(Decimal("0.01")))
+
+    def _split(self, obj):
+        """Typed RT / OT when the entry has them; otherwise the pay rules' split (passed in as context)."""
+        if obj.rt_hours is not None or obj.ot_hours is not None:
+            return obj.rt_hours or Decimal("0"), obj.ot_hours or Decimal("0")
+        split = (self.context.get("splits") or {}).get(obj.id)
+        if split is None:
+            return None, None
+        return split.rt, split.ot + split.dt
+
+    def get_rt_hours(self, obj):
+        rt, _ = self._split(obj)
+        return str(Decimal(rt).quantize(Decimal("0.01"))) if rt is not None else None
+
+    def get_ot_hours(self, obj):
+        _, ot = self._split(obj)
+        return str(Decimal(ot).quantize(Decimal("0.01"))) if ot is not None else None
+
+    def get_status(self, obj):
+        items = [i for i in obj.timeentryapprovalitem_set.all() if not i.is_deleted]
+        return max(items, key=lambda i: i.created_at).status if items else ""
+
+    def get_lem_numbers(self, obj):
+        return [lem.lem_number for lem in obj.lem_reports.all() if not lem.is_deleted]
+
+    def get_field_ticket(self, obj):
+        ticket = obj.field_ticket()
+        return ({"number": ticket.ticket_number, "lem_number": ticket.lem_number, "status": ticket.status}
+                if ticket else None)
+
+    def get_locked_reason(self, obj):
+        return entry_lock_reason(obj)
 
     def get_user(self, obj):
         full_name = obj.user.get_full_name().strip()

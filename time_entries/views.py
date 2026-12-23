@@ -1,4 +1,5 @@
 from core.utils.envision_time import local_day_range
+from django.db import transaction
 from django.db.models import Q
 from user_permissions.access import has_perm, workspaces_with
 from user_permissions.drf import require
@@ -19,7 +20,8 @@ from django.contrib.auth import get_user_model
 
 
 from approvals.models import TimeEntryApprovalItem, TimeEntryApproval
-from approvals.review import resubmit_entry
+from approvals.review import refresh_week_status, resubmit_entry
+from core.utils.pay_rules import split_entries
 from approvals.utils import get_week_bounds
 from reports.models import LEMReport
 from .models import APPROVED_LOCK_MESSAGE, TimeEntry
@@ -597,6 +599,85 @@ class BulkTimeEntryViewSet(viewsets.ViewSet):
         }, status=response_status)
 
 
+# The Update Time list covers at most this many days at once.
+MAX_LIST_DAYS = 62
+# Bulk delete takes at most this many entries at once.
+MAX_BULK_DELETE = 500
+
+
+def rehome_entry_approval(request, entry, old_approval_ids=()):
+    """Keep an edited entry in its person's Sun-Sat approval week: moved there if its date left the week, and
+    every week it touched gets its total (and status) worked out again; a week left empty goes."""
+    from .field_ticket_views import sync_approval_total
+
+    week_start, week_end = get_week_bounds(timezone.localtime(entry.start_time).date())
+    touched = set(old_approval_ids)
+    for item in TimeEntryApprovalItem.objects.filter(time_entry=entry).select_related("approval"):
+        approval = item.approval
+        if approval.user_id != entry.user_id or approval.start_date != week_start:
+            approval, _ = TimeEntryApproval.objects.get_or_create(
+                workspace=entry.workspace, user=entry.user, start_date=week_start, end_date=week_end,
+                defaults={"status": "submitted", "created_by": request.user},
+            )
+            item.approval = approval
+            item.save(update_fields=["approval"])
+        touched.add(approval.pk)
+    for approval in TimeEntryApproval.objects.filter(pk__in=touched):
+        if TimeEntryApprovalItem.objects.filter(approval=approval, time_entry__is_deleted=False).exists():
+            sync_approval_total(approval)
+            refresh_week_status(approval)
+        else:
+            approval.delete()
+
+
+class BulkTimeEntryDeleteView(APIView):
+    """
+    POST /api/time_entries/bulk-delete/   Body: {"ids": ["<time entry id>", ...]}
+
+    Deletes each entry by the same rules as deleting one (own time, or anyone's with "Delete others' time"; never
+    approved time, time on a field ticket or on an archived project). Locked or refused entries are skipped with
+    their reason; the rest go, and their weeks' totals are worked out again.
+    Responds {"deleted": [ids], "skipped": [{"id", "error"}]}.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        ids = request.data.get("ids") if isinstance(request.data, dict) else None
+        if not isinstance(ids, list) or not ids:
+            return Response({"error": "Give the ids of the entries to delete."}, status=400)
+        if len(ids) > MAX_BULK_DELETE:
+            return Response({"error": f"Delete at most {MAX_BULK_DELETE} entries at once."}, status=400)
+        try:
+            ids = list(dict.fromkeys(str(UUID(str(i))) for i in ids))
+        except (TypeError, ValueError, AttributeError):
+            return Response({"error": "ids must be time entry ids."}, status=400)
+
+        lister = BulkTimeEntryEditViewSet()
+        lister.request = request
+        visible = {str(e.id): e for e in lister.get_queryset().filter(id__in=ids)}
+        deleter = TimeEntryViewSet()
+        deleter.request = request
+        deleter.format_kwarg = None
+
+        deleted, skipped = [], []
+        for entry_id in ids:
+            entry = visible.get(entry_id)
+            if entry is None:
+                skipped.append({"id": entry_id, "error": "Not found, or not yours to change."})
+                continue
+            try:
+                with transaction.atomic():
+                    deleter.perform_destroy(entry)
+                deleted.append(entry_id)
+            except (ValidationError, PermissionDenied) as exc:
+                detail = exc.detail
+                if isinstance(detail, list):
+                    detail = " ".join(str(d) for d in detail)
+                skipped.append({"id": entry_id, "error": str(detail)})
+        return Response({"deleted": deleted, "skipped": skipped})
+
+
 class BulkTimeEntryEditViewSet(viewsets.ViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -611,15 +692,17 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
     def get_queryset(self):
         user = self.request.user
 
+        base = (TimeEntry.objects.select_related("user", "project", "task")
+                .prefetch_related("lem_reports", "timeentryapprovalitem_set"))
         if user.is_superuser:
-            return TimeEntry.objects.select_related("user").filter(is_deleted=False)
+            return base.filter(is_deleted=False)
 
         workspace_ids = WorkspaceMember.objects.filter(
             user=user, is_active=True, is_deleted=False,
         ).values_list("workspace_id", flat=True)
         # Their own time, plus everyone's in workspaces where they may edit other people's time.
         edit_all = workspaces_with(user, "timesheet.edit_all") or set()
-        return TimeEntry.objects.select_related("user").filter(
+        return base.filter(
             workspace_id__in=workspace_ids, is_deleted=False,
         ).filter(Q(user=user) | Q(workspace_id__in=edit_all))
 
@@ -634,6 +717,7 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
         project_id_param = _get("projects_id") or _get("project_id")
         start_date_param = _get("start_date")
         end_date_param = _get("end_date")
+        user_param = _get("user_id") or _get("user")
 
         if ids_param:
             if isinstance(ids_param, (list, tuple)):
@@ -661,21 +745,33 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
                 end_date = datetime.strptime(str(end_date_param), "%Y-%m-%d").date()
             except ValueError:
                 raise ValidationError("start_date/end_date must be in YYYY-MM-DD format.")
+            if end_date < start_date:
+                raise ValidationError("The To date can't be before the From date.")
+            if (end_date - start_date).days + 1 > MAX_LIST_DAYS:
+                raise ValidationError(f"Pick at most {MAX_LIST_DAYS} days.")
             queryset = queryset.filter(**local_day_range("start_time", start_date, end_date))
+
+        if user_param:
+            user_id = self._as_uuid_string(user_param)
+            if not user_id:
+                raise ValidationError("user must be a user id.")
+            queryset = queryset.filter(user_id=user_id)
 
         if project_id_param:
             queryset = queryset.filter(project_id=project_id_param)
 
-        return queryset
+        return queryset.order_by("start_time")
+
+    def _rows(self, queryset):
+        entries = list(queryset)
+        return BulkTimeEntryOutputSerializer(entries, many=True, context={"splits": split_entries(entries)}).data
 
     def list(self, request):
         # Never the whole table: a filter is required (this list has no pages).
         params = request.query_params
         if not any(params.get(key) for key in ("ids", "date", "start_date", "end_date")):
             return Response({"error": "Give ids, a date, or start_date / end_date."}, status=400)
-        queryset = self._filter_queryset(self.get_queryset(), params)
-        serializer = BulkTimeEntryOutputSerializer(queryset, many=True)
-        return Response(serializer.data)
+        return Response(self._rows(self._filter_queryset(self.get_queryset(), params)))
 
     def _local_dt(self, dt):
         if dt is None:
@@ -692,9 +788,7 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
 
     def create(self, request):
         if isinstance(request.data, dict):
-            queryset = self._filter_queryset(self.get_queryset(), request.data)
-            serializer = BulkTimeEntryOutputSerializer(queryset, many=True)
-            return Response(serializer.data)
+            return Response(self._rows(self._filter_queryset(self.get_queryset(), request.data)))
 
         serializer = BulkTimeEntryEditSerializer(data=request.data, many=True)
         serializer.is_valid(raise_exception=True)
@@ -713,7 +807,8 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
                 if reason:
                     raise ValidationError(reason)
                 if entry.is_locked:
-                    raise ValidationError("This time entry is approved and cannot be edited.")
+                    raise ValidationError(APPROVED_LOCK_MESSAGE)
+                old_approvals = {item.approval_id for item in TimeEntryApprovalItem.objects.filter(time_entry=entry)}
 
                 local_start_dt = self._local_dt(entry.start_time)
                 local_end_dt = self._local_dt(entry.end_time) if entry.end_time else None
@@ -741,6 +836,17 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
                 start_dt = timezone.make_aware(start_dt_naive, current_tz)
                 end_dt = timezone.make_aware(end_dt_naive, current_tz)
 
+                # Typed RT / OT: kept as typed, and the entry runs start + RT + OT.
+                typed = "rt_hours" in data or "ot_hours" in data
+                if typed:
+                    rt = data.get("rt_hours") if data.get("rt_hours") is not None else Decimal("0")
+                    ot = data.get("ot_hours") if data.get("ot_hours") is not None else Decimal("0")
+                    if rt + ot <= 0:
+                        raise ValidationError("Enter RT or OT hours.")
+                    if rt + ot > 24:
+                        raise ValidationError("RT + OT can't be more than 24 hours.")
+                    end_dt = start_dt + timedelta(minutes=int((rt + ot) * 60))
+
                 if end_dt <= start_dt:
                     raise ValidationError("End time must be after start time.")
 
@@ -753,10 +859,8 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
                 else:
                     project_id = entry.project_id
 
-                if not project_id:
-                    raise ValidationError("project is required.")
                 ensure_open(entry.project)  # time on an archived project stays as it was
-                if project_id != entry.project_id:
+                if project_id and project_id != entry.project_id:
                     resolve_project_workspace(entry.user, project_id)
 
                 job_title_id = data.get("job_title") if "job_title" in data else entry.job_title_id
@@ -784,6 +888,11 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
                 if "hotels" in data:
                     entry.hotels = data.get("hotels")
 
+                if typed:
+                    entry.rt_hours, entry.ot_hours = rt, ot
+                elif entry.start_time != start_dt or entry.end_time != end_dt:
+                    # New times without typed hours: the pay rules split them again.
+                    entry.rt_hours = entry.ot_hours = None
                 entry.start_time = start_dt
                 entry.end_time = end_dt
                 entry.duration = int(duration_seconds // 60)
@@ -791,6 +900,7 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
                 entry.cost = cost
                 entry.save()
                 resubmit_entry(entry)
+                rehome_entry_approval(request, entry, old_approvals)
 
                 log_activity(
                     request.user,
@@ -800,7 +910,7 @@ class BulkTimeEntryEditViewSet(viewsets.ViewSet):
                     request=request
                 )
 
-                updated_entries.append(entry.id)
+                updated_entries.append(str(entry.id))
 
             except Exception as e:
                 errors.append({"index": index, "id": str(data.get("id")), "error": str(e)})
