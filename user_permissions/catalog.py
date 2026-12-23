@@ -65,6 +65,8 @@ CATALOG = [
          "See the One employee switch and save one-employee (Template 3) tickets: night shift, stat holiday, admin fee."),
         ("view_all", "View all field tickets", ""),
         ("revise", "Edit / revise field tickets", ""),
+        ("change_date", "Change a ticket's date",
+         "Move a field ticket to another day when revising it; its people's time moves with it."),
         ("delete", "Void / delete field tickets", ""),
         ("approve", "Accept / reject field tickets", ""),
         ("invoice", "Mark field tickets invoiced", ""),

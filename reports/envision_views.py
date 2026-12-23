@@ -101,6 +101,8 @@ def _field_ticket_pdf(lem, report_data):
 # One-employee tickets (template 3) need their own permission, on top of creating / revising field tickets.
 ONE_EMPLOYEE_PERMISSION = "field_tickets.one_employee"
 NO_ONE_EMPLOYEE_PERMISSION = "You don't have permission to save one-employee tickets."
+CHANGE_DATE_PERMISSION = "field_tickets.change_date"
+NO_CHANGE_DATE_PERMISSION = "You don't have permission to change a field ticket's date."
 
 
 def _invalid_template_response(template):
@@ -1637,7 +1639,8 @@ class EnvisionFieldTicketReviseView(APIView):
       - `id` of one of the ticket's current time entries  -> that entry is updated in place
       - no `id`                                           -> a new time entry is added (e.g. another employee)
       - a current entry that is not in the list           -> removed from the timesheet and the approvals
-    The ticket's project, task and date can't be changed (void and re-enter for that).
+    The ticket's project and task can't be changed (void and re-enter for that). Its first day changes only with
+    "date_from" and the field_tickets.change_date permission; the entries must then be on the new day(s).
 
     Everything happens in one transaction: time entries, asset usages, weekly approvals (item moved if the
     employee/week changed, total_hours recalculated — admins may edit approved/locked entries), the LEM's
@@ -1672,13 +1675,31 @@ class EnvisionFieldTicketReviseView(APIView):
                 status=400,
             )
 
-        # The first day never changes (it sets the LEM number's year); the last day can (date_to: a later or earlier
-        # last day, or the first day / blank for one day). Left out: the ticket keeps the days it has.
+        # The first day changes only for people allowed to move tickets (date_from; the whole ticket moves with it:
+        # a several-day ticket keeps its length unless date_to says otherwise). The last day can change (date_to: a
+        # later or earlier last day, or the first day / blank for one day). Left out: the ticket keeps its days.
         first_day = lem.lem_date
         last_day = lem.lem_end_date
-        if "date_to" in request.data and first_day:
+        moved_by = None
+        if request.data.get("date_from") and first_day:
             try:
-                first_day, last_day = ticket_range(first_day, request.data.get("date_to"))
+                new_first = parse_day(request.data.get("date_from"))
+            except ValueError as exc:
+                return Response({"error": str(exc), "date_from": [str(exc)]}, status=400)
+            if new_first != first_day:
+                if not has_perm(request.user, lem.project.workspace_id, CHANGE_DATE_PERMISSION):
+                    return Response({"error": NO_CHANGE_DATE_PERMISSION}, status=403)
+                if new_first > timezone.localdate():
+                    problem = "A field ticket can't be dated in the future."
+                    return Response({"error": problem, "date_from": [problem]}, status=400)
+                moved_by = new_first - first_day
+                first_day = new_first
+                if last_day:
+                    last_day = last_day + moved_by
+        if first_day and ("date_to" in request.data or moved_by):
+            try:
+                first_day, last_day = ticket_range(
+                    first_day, request.data.get("date_to") if "date_to" in request.data else last_day)
             except ValueError as exc:
                 return Response({"error": str(exc), "date_to": [str(exc)]}, status=400)
         for row in rows:
@@ -1686,7 +1707,7 @@ class EnvisionFieldTicketReviseView(APIView):
                 return Response({"error": "A revision can't change the ticket's project or task."}, status=400)
             if first_day and not in_range(row["date"], first_day, last_day):
                 problem = (f"Every entry must be on one of the ticket's days ({range_label(first_day, last_day)})."
-                           if last_day else "A revision can't change the ticket's date.")
+                           if last_day else f"Every entry must be on the ticket's day ({range_label(first_day, None)}).")
                 return Response({"error": problem}, status=400)
         payload_ids = [row["id"] for row in rows if row.get("id")]
         if len(payload_ids) != len(set(payload_ids)):
@@ -1729,7 +1750,8 @@ class EnvisionFieldTicketReviseView(APIView):
         new_number = None
         typed = str(request.data.get("new_lem_number") or "").strip()
         if typed and typed != lem.bare_number:
-            new_number, problem = _typed_lem_number(typed, lem.project.workspace, lem.lem_date, _series_prefix(lem),
+            new_number, problem = _typed_lem_number(typed, lem.project.workspace, first_day or lem.lem_date,
+                                                    _series_prefix(lem),
                                                     own=lem)
             if problem:
                 return Response({"error": problem, "lem_number": [problem]}, status=400)
@@ -1756,14 +1778,16 @@ class EnvisionFieldTicketReviseView(APIView):
         try:
             with transaction.atomic():
                 return self._revise(request, lem, rows, payload_ids, checked_equipment, last_day, employee, approver,
-                                    count_as_revision, new_number, one_employee_values)
+                                    count_as_revision, new_number, one_employee_values,
+                                    first_day=first_day if moved_by else None)
         except ValueError as exc:
             return Response({"error": str(exc)}, status=400)
         except _PdfFailed as exc:
             return Response({"error": f"PDF generation failed: {exc}"}, status=500)
 
     def _revise(self, request, lem, rows, payload_ids, checked_equipment=None, last_day=None, employee=("", ""),
-                approver=NO_APPROVER, count_as_revision=True, new_number=None, one_employee_values=None):
+                approver=NO_APPROVER, count_as_revision=True, new_number=None, one_employee_values=None,
+                first_day=None):
         # Lock the ticket so two admins revising at once get R01 and R02, not two R01s.
         lem = (
             LEMReport.objects.select_for_update(of=("self",))
@@ -1808,6 +1832,15 @@ class EnvisionFieldTicketReviseView(APIView):
             lem.number_as_typed = True
         new_printed = lem.current_printed_revision + (1 if count_as_revision else 0)
 
+        # A new first day: the ticket moves, and its day-by-day Equipment lines move with it (unless a new
+        # Equipment list was sent, already on the new days).
+        old_day = lem.lem_date
+        if first_day and first_day != old_day:
+            if checked_equipment is None:
+                for usage in AssetUsage.objects.filter(lem_report=lem, time_entry__isnull=True, work_date__isnull=False):
+                    usage.work_date = usage.work_date + (first_day - old_day)
+                    usage.save(update_fields=["work_date"])
+            lem.lem_date = first_day
         lem.lem_end_date = last_day
         if checked_equipment is not None:
             replace_ticket_equipment(lem, checked_equipment)
@@ -1935,6 +1968,8 @@ class EnvisionFieldTicketReviseView(APIView):
                 else "Resubmitted with corrections (not counted as a revision)")
         if lem.bare_number != old_number:
             note += f". Number changed from {old_number} to {lem.bare_number}"
+        if old_day and lem.lem_date != old_day:
+            note += f". Date moved from {old_day:%b %d, %Y} to {lem.lem_date:%b %d, %Y}"
         lem.set_status(LEMReport.STATUS_PENDING, request.user, note)
         notify_ticket(lem, request.user, Notification.TICKET_UPDATED)
 

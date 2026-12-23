@@ -25,6 +25,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from approvals.models import TimeEntryApproval, TimeEntryApprovalItem
+from approvals.review import refresh_week_status
 from approvals.utils import get_week_bounds
 from core.utils.envision_time import envision_local_to_utc, local_day_range, utc_to_envision_local
 from core.utils.logger import log_activity
@@ -35,6 +36,7 @@ from projects.role_utils import labour_cost, resolve_entry_role, resolve_project
 from user_permissions.drf import require
 from workspaces.models import WorkspaceMember
 
+from .field_ticket_views import sync_approval_total
 from .models import TimeEntry
 from .rules import ensure_not_future
 
@@ -190,6 +192,7 @@ class BulkHoursView(APIView):
         project_id = body.get("project") or None
         job_title_id, hourly_rate = resolve_entry_role(person, project_id, workspace)
         created = []
+        weeks = {}
         with transaction.atomic():
             for row in rows:
                 hours = row["rt"] + row["ot"]
@@ -220,7 +223,12 @@ class BulkHoursView(APIView):
                 TimeEntryApprovalItem.objects.create(
                     approval=approval, time_entry=entry, approved=True, created_by=request.user,
                 )
+                weeks[approval.pk] = approval
                 log_activity(request.user, action="CREATE", model_name="TimeEntry", object_id=entry.id,
                              request=request)
                 created.append(str(entry.id))
+            # Each touched week's hours, and an approved week with new time waits for review again.
+            for approval in weeks.values():
+                sync_approval_total(approval)
+                refresh_week_status(approval)
         return Response({"created": len(created), "ids": created}, status=status.HTTP_201_CREATED)

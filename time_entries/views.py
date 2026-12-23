@@ -1,13 +1,13 @@
 from core.utils.envision_time import local_day_range
 from django.db.models import Q
-from user_permissions.access import workspaces_with
+from user_permissions.access import has_perm, workspaces_with
 from user_permissions.drf import require
 from rest_framework import viewsets, permissions, status
 from rest_framework.response import Response
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError, PermissionDenied
 from rest_framework.views import APIView
-from django.db.models import Prefetch, Sum
+from django.db.models import Count, Prefetch, Sum
 from django.db.models.functions import TruncDate
 from zoneinfo import ZoneInfo
 from collections import defaultdict
@@ -22,7 +22,7 @@ from approvals.models import TimeEntryApprovalItem, TimeEntryApproval
 from approvals.review import resubmit_entry
 from approvals.utils import get_week_bounds
 from reports.models import LEMReport
-from .models import TimeEntry
+from .models import APPROVED_LOCK_MESSAGE, TimeEntry
 from .serializers import (
     TimeEntrySerializer,
     BulkTimeEntrySerializer,
@@ -236,9 +236,9 @@ class TimeEntryViewSet(viewsets.ModelViewSet):
         if reason:
             raise ValidationError(reason)
         ensure_open(entry.project)  # time on an archived project stays as it was
-        # ❌ Prevent editing if approved (locked)
+        # Approved time is locked (an approver rejects it first to unlock it).
         if entry.is_locked:
-            raise ValidationError("This time entry is approved and cannot be edited.")
+            raise ValidationError(APPROVED_LOCK_MESSAGE)
 
         validated_data = serializer.validated_data
         project = validated_data.get("project", entry.project)
@@ -420,21 +420,29 @@ class TimeEntryViewSet(viewsets.ModelViewSet):
         return False
 
     def perform_destroy(self, instance):
-        if instance.user_id != self.request.user.id:
-            require(self.request.user, instance.workspace_id, "timesheet.delete_all",
-                    "You don't have permission to delete other people's time.")
+        can_delete_all = has_perm(self.request.user, instance.workspace_id, "timesheet.delete_all")
+        if instance.user_id != self.request.user.id and not can_delete_all:
+            raise PermissionDenied("You don't have permission to delete other people's time.")
+        # Time on a field ticket (linked to it) comes off by revising the ticket, and approved time stays (an approver
+        # rejects it first to unlock it), for everyone.
         reason = instance.timesheet_lock_reason()
         if reason:
             raise ValidationError(reason)
+        if instance.is_locked:
+            raise ValidationError(APPROVED_LOCK_MESSAGE)
         ensure_open(instance.project)  # time on an archived project stays as it was
-        employee_full_name = instance.user.get_full_name().strip() or f"{instance.user.first_name} {instance.user.last_name}".strip() or getattr(instance.user, "username", "")
-        employee_name = self._normalize_text(employee_full_name)
-        job_title = self._normalize_text(instance.job_title.name if instance.job_title else "")
-        entry_dates = self._entry_dates(instance)
 
-        lem_reports = LEMReport.objects.filter(project=instance.project)
-        if any(self._lem_contains_entry(lem_report.report_data, entry_dates, employee_name, job_title) for lem_report in lem_reports):
-            raise ValidationError("This time entry is already part of a LEM and cannot be deleted.")
+        # Older LEMs list their people by name only (no linked entries): someone deleting their own time can't take
+        # away time such a LEM shows. People who may delete anyone's time can.
+        if not can_delete_all and instance.project_id:
+            employee_full_name = instance.user.get_full_name().strip() or f"{instance.user.first_name} {instance.user.last_name}".strip() or getattr(instance.user, "username", "")
+            employee_name = self._normalize_text(employee_full_name)
+            job_title = self._normalize_text(instance.job_title.name if instance.job_title else "")
+            entry_dates = self._entry_dates(instance)
+            lem_reports = (LEMReport.objects.filter(project=instance.project, is_deleted=False)
+                           .annotate(linked=Count("time_entries")).filter(linked=0))
+            if any(self._lem_contains_entry(lem_report.report_data, entry_dates, employee_name, job_title) for lem_report in lem_reports):
+                raise ValidationError("This time entry is already part of a LEM and cannot be deleted.")
 
         approvals = list(
             TimeEntryApproval.objects.filter(items__time_entry=instance).distinct()

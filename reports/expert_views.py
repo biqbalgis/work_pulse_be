@@ -113,6 +113,14 @@ def usage_cost(usage, entry):
     return cost
 
 
+def rejected_ticket_entries():
+    """Ids of time entries on a rejected field ticket. Their hours are left out of every Expert report (overview,
+    profitability, payroll) until the ticket is revised or approved."""
+    return LEMReport.time_entries.through.objects.filter(
+        lemreport__status=LEMReport.STATUS_REJECTED, lemreport__is_deleted=False,
+    ).values("timeentry_id")
+
+
 class Filters:
     """The report's filters, read once from the query string, and the querysets they narrow."""
 
@@ -153,7 +161,7 @@ class Filters:
         _, hi = envision_day_bounds_utc(end)
         qs = before_archive(TimeEntry.objects).filter(
             workspace_id=self.workspace_id, is_deleted=False, start_time__gte=lo, start_time__lte=hi,
-        )
+        ).exclude(id__in=rejected_ticket_entries())
         if people:
             qs = qs.filter(user_id__in=people)
         if self.approved_only if approved is None else approved:
@@ -172,7 +180,7 @@ class Filters:
             time_entry__isnull=True, lem_report__isnull=False, lem_report__is_deleted=False,
             lem_report__project__workspace_id=self.workspace_id,
             line_day__gte=self.date_from, line_day__lte=self.date_to,
-        )
+        ).exclude(lem_report__status=LEMReport.STATUS_REJECTED)
         if self.projects:
             qs = qs.filter(lem_report__project_id__in=self.projects)
         if self.clients:
@@ -290,7 +298,8 @@ class ExpertOverviewView(_ExpertView):
         if filters.employees:
             approvals = approvals.filter(user_id__in=filters.employees)
         approvals = approvals.annotate(
-            minutes=Sum("items__time_entry__duration", filter=Q(items__is_deleted=False, items__time_entry__is_deleted=False)),
+            minutes=Sum("items__time_entry__duration", filter=Q(items__is_deleted=False, items__time_entry__is_deleted=False)
+                        & ~Q(items__time_entry_id__in=rejected_ticket_entries())),
         ).order_by("start_date", "created_at")
         approval_rows = [
             {

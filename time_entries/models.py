@@ -77,3 +77,21 @@ class TimeEntry(SoftDeleteModel):
 
     def __str__(self):
         return f"{self.user} - {self.project}"
+
+
+APPROVED_LOCK_MESSAGE = "This time is approved, so it can't be edited or deleted."
+
+
+def entry_lock_reason(entry):
+    """Why nobody can edit or delete this entry (from the timesheet or the Approvals page), or "": time on a
+    field ticket (revise the ticket), approved time (an approver rejects it first to unlock it) and time on an
+    archived project."""
+    reason = entry.timesheet_lock_reason()
+    if reason:
+        return reason
+    if entry.is_locked:
+        return APPROVED_LOCK_MESSAGE
+    project = entry.project if entry.project_id else None
+    if project is not None and project.archived_at is not None:
+        return f"Project {project.name} is archived, so its time can't be changed."
+    return ""

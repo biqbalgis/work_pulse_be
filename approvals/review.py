@@ -94,6 +94,7 @@ def _usage_lines(entry, billable):
 
 def _entry_detail(item, ticket_numbers, split=None):
     entry = item.time_entry
+    ticket = ticket_numbers.get(entry.id)
     start = utc_to_envision_local(entry.start_time)
     end = utc_to_envision_local(entry.end_time) if entry.end_time else None
     billable = entry.is_billable_to_client
@@ -122,7 +123,10 @@ def _entry_detail(item, ticket_numbers, split=None):
         "non_billable_project": bool(project and not project.billable),
         "meals": entry.meals,
         "hotels": entry.hotels,
-        "source": ticket_numbers.get(entry.id) or "",
+        "source": ticket.ticket_number if ticket else "",
+        # The ticket's own number (e.g. FTF-26-000071), to open it for editing; its status (invoiced: locked).
+        "source_lem_number": ticket.lem_number if ticket else "",
+        "source_status": ticket.status if ticket else "",
         # Regular / overtime (1.5x) / double time (2x) hours by the pay rules (core.utils.pay_rules).
         "rt_hours": _money(split.rt) if split else None,
         "ot_hours": _money(split.ot) if split else None,
@@ -150,7 +154,7 @@ def week_detail(approval, splits=None, billed=None):
     for item in items:
         tickets = [lem for lem in item.time_entry.lem_reports.all() if not lem.is_deleted]
         if tickets:
-            ticket_numbers[item.time_entry_id] = tickets[0].ticket_number
+            ticket_numbers[item.time_entry_id] = tickets[0]
 
     # The pay-rule split is worked out once and shared by the totals and the per-entry rows.
     if splits is None:

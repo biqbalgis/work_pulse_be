@@ -4,7 +4,8 @@ from rest_framework import serializers
 from django.utils import timezone
 
 from organization_asset.models import AssetUsage
-from .models import TimeEntry
+from user_permissions.access import has_perm
+from .models import TimeEntry, entry_lock_reason
 
 class AssetUsageOutputSerializer(serializers.ModelSerializer):
     asset_name = serializers.CharField(source="asset.name", read_only=True)
@@ -59,22 +60,50 @@ class TimeEntrySerializer(serializers.ModelSerializer):
     review = serializers.SerializerMethodField()
     # The field ticket this time is on: {"number", "status"}; such time is only changed by revising the ticket.
     field_ticket = serializers.SerializerMethodField()
+    # What the person asking may do with this entry: {"can_edit", "can_delete", "locked_reason"}. Approved time,
+    # time on a field ticket and time on an archived project are locked for everyone.
+    actions = serializers.SerializerMethodField()
 
     class Meta:
         model = TimeEntry
         fields = [
             "id","user","workspace","project","project_name","task","task_name","job_title","description",
             "start_time","end_time","duration","hourly_rate","cost","billable",
-            "meals","hotels","assets","asset_inputs","created_at","created_by","is_locked","review","field_ticket"
+            "meals","hotels","assets","asset_inputs","created_at","created_by","is_locked","review","field_ticket","actions"
         ]
         read_only_fields = [
             "id","user","workspace","duration","hourly_rate","cost",
-            "created_at","created_by","assets","task_name","project_name","is_locked","review","field_ticket"
+            "created_at","created_by","assets","task_name","project_name","is_locked","review","field_ticket","actions"
         ]
 
     def get_field_ticket(self, obj):
         ticket = obj.field_ticket()
-        return {"number": ticket.ticket_number, "status": ticket.status} if ticket else None
+        return ({"number": ticket.ticket_number, "lem_number": ticket.lem_number, "status": ticket.status}
+                if ticket else None)
+
+    def _may(self, user, workspace_id, code):
+        cache = self.context.setdefault("_perm_cache", {})
+        key = (workspace_id, code)
+        if key not in cache:
+            cache[key] = has_perm(user, workspace_id, code)
+        return cache[key]
+
+    def get_actions(self, obj):
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user is None or not user.is_authenticated:
+            return None
+        reason = entry_lock_reason(obj)
+        if reason:
+            return {"can_edit": False, "can_delete": False, "locked_reason": reason}
+        own = obj.user_id == user.id
+        can_edit = own or self._may(user, obj.workspace_id, "timesheet.edit_all")
+        can_delete = own or self._may(user, obj.workspace_id, "timesheet.delete_all")
+        return {
+            "can_edit": can_edit,
+            "can_delete": can_delete,
+            "locked_reason": "" if can_edit or can_delete else "You don't have permission to change other people's time.",
+        }
 
     def get_review(self, obj):
         items = [item for item in obj.timeentryapprovalitem_set.all() if not item.is_deleted]
